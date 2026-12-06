@@ -1,5 +1,7 @@
 # Scraper Handoff Spec — Aqarmap Listing Detail Page
 
+> **Historical (v4).** This spec describes the listing **detail** page. Since v5 the scraper reads results pages only and never requests detail pages. For what v7 stores, see [FIELDS.md](FIELDS.md).
+
 **Target:** `https://aqarmap.com.eg/en/listing/7416775-for-rent-alexandria-el-mandara-alex-el-mandara-bahri-sidi-kamal-st/`
 
 ---
