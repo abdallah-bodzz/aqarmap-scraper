@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aqarmap-scraper"
-version = "4.0.0"
-description = "Resumable SQLite-backed scraper for Aqarmap listing and detail pages."
+version = "5.0.0"
+description = "Resumable SQLite-backed scraper for Aqarmap rental results pages."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary. All rights reserved." }
@@ -41,5 +41,5 @@ target-version = "py310"
 select = ["E", "F", "W"]
 
 [tool.ruff.lint.per-file-ignores]
-# v4 is committed as-is. It has long lines and one unused import that I did not change.
+# The scraper is a single file with long lines.
 "aqarmap_scraper.py" = ["E501", "F401"]
