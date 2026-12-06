@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aqarmap-scraper"
-version = "5.0.0"
+version = "6.0.0"
 description = "Resumable SQLite-backed scraper for Aqarmap rental results pages."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,13 +15,15 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "httpx[http2]>=0.27",
+    "curl_cffi>=0.7",
     "selectolax>=0.3.21",
 ]
 
 [project.optional-dependencies]
+httpx = ["httpx[http2]>=0.27"]
+playwright = ["playwright>=1.40"]
 export = ["pyarrow>=15", "openpyxl>=3.1"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5"]
+dev = ["pytest>=8", "ruff>=0.5"]
 
 [project.scripts]
 aqarmap-scraper = "aqarmap_scraper:main"

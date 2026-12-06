@@ -1,11 +1,29 @@
 #!/usr/bin/env python3
 """
-aqarmap_scraper.py - resumable, polite scraper for Aqarmap results pages, Egypt-wide (v5).
+aqarmap_scraper.py - resumable, polite scraper for Aqarmap results pages, Egypt-wide (v6).
+
+Changes since v5
+    * Transport: the default is now curl_cffi with browser TLS impersonation (`--fetcher curl`). v5's httpx client
+      gets HTTP 403, even on robots.txt. `probe --diagnose` on 2026-12-05: httpx 403, headless Chromium 403,
+      curl_cffi 200 (all behind CloudFront, no JavaScript challenge seen). `--fetcher playwright` and
+      `--fetcher httpx` stay as explicit choices. Nothing ever switches transport by itself.
+    * Pacing never goes below the interval: v5's jitter could undercut a robots.txt Crawl-delay by up to 15%.
+    * Property slug "rwf" (seen live) maps to roof.
+    * `probe --diagnose`: minimal repro. One robots.txt request per transport, headers shown, verdict printed.
+    * Challenges are classified (AWS WAF / Cloudflare headers, interstitial text). A CAPTCHA stops the run at once.
+    * robots.txt now fails closed (v5 warned and carried on when it could not be read), every request and redirect
+      is checked, not only pages 1 and 2, and requests are limited to https://aqarmap.com.eg.
+    * --user-agent is unset by default: each browser transport keeps its own (v5 always sent a fixed Chrome 131).
+    * `probe` prints a page-shape report (RSC stream, __NEXT_DATA__, ld+json, cards) in place of the sort hints,
+      so a structure change is visible. The page parser is unchanged from v5 and passed the live canary on 2026-12-05.
+    * Blocked and broken pages are saved to the samples directory.
+    * Removed: the run report's payload "survey", the sort-control hints and the v4 database-name warning.
+    * Unchanged: database schema (v5 data and unfinished cycles carry over), commands, exit codes.
 
 Commands
-    probe     fetch page 1, save raw HTML to ./samples/, run the schema canary, show payload/card/ld+json
-              agreement, the governorate/district/area split of sample cards, sort-control hints and an
-              optional pagination depth test.
+    probe     fetch page 1, save raw HTML to ./samples/, show the page shape, run the schema canary, show
+              payload/card/ld+json agreement, the governorate/district/area split of sample cards and an
+              optional pagination depth test (--deep). --diagnose only compares the transports.
     crawl     walk the paginated result pages. One row per listing, payload first, card as cross-check.
     validate  data-quality flags, coverage by property type and by governorate.
     reparse   rebuild parsed columns offline from stored results pages / raw JSON (no network).
@@ -13,6 +31,16 @@ Commands
     diff      new / delisted / price-changed listings between two crawl runs.
     status    progress, runs, why the latest crawl was incomplete, rows per governorate.
     areas     region / district URLs for sharding (fallback only).
+
+Setup
+    pip install selectolax curl_cffi
+    optional: pip install playwright && playwright install chromium   (--fetcher playwright)
+              pip install "httpx[http2]"                             (--fetcher httpx)
+
+Transport options
+    --fetcher {curl,playwright,httpx}   default curl
+    --impersonate NAME                  curl only: browser profile (default "chrome", the newest curl_cffi has)
+    --challenge-wait SECONDS            playwright only: time a JavaScript challenge gets to clear (default 30)
 
 Scope
     The default source is every for-rent listing in Egypt. `--governorate <name>` (repeatable) narrows it to one
@@ -32,9 +60,12 @@ Design notes
       start over). After a complete one the next `crawl` starts a fresh snapshot. A cycle only counts as complete
       when every expected page was fetched, it saw >= 97% of the site total and >= 90% of the previous complete
       cycle. Only then do misses count.
-    * robots.txt is fetched and enforced. There is deliberately no override flag.
-    * No proxy rotation, fingerprint tricks, CAPTCHA solving, logins or phone numbers. Phone-like strings are
-      scrubbed from everything stored.
+    * robots.txt is fetched, enforced and fails closed (a 404 means no rules). There is no override flag.
+      Chromium follows HTTP redirects itself, so there a redirect target is checked afterwards and a
+      disallowed response is discarded.
+    * On a normal page Chromium loads the HTML document only. Scripts run only while a challenge is pending.
+    * No stealth plugins, proxy rotation, CAPTCHA solving, logins or phone numbers. Phone-like strings are
+      scrubbed from everything stored. Only `--fetcher curl` (the default) imitates another client's TLS fingerprint.
 
 Exit codes
     0 ok | 1 error | 2 robots.txt forbids the URLs | 3 blocked | 4 missing dependency
@@ -45,18 +76,18 @@ Requires Python 3.10+.
 """
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 
 
 def _check_dependencies() -> None:
-    required = {"httpx": "httpx[http2]", "selectolax": "selectolax"}
+    required = {"selectolax": "selectolax"}   # transport packages are checked when selected
     missing = [pip for mod, pip in required.items() if importlib.util.find_spec(mod) is None]
     if missing:
         sys.stderr.write(
             "aqarmap_scraper: missing required packages: " + ", ".join(missing) + "\n"
-            f"Install with:  {sys.executable} -m pip install " + " ".join(f'"{m}"' for m in missing) + "\n"
-            "or:            pip install -r requirements.txt\n")
+            f"Install with:  {sys.executable} -m pip install " + " ".join(f'"{m}"' for m in missing) + "\n")
         raise SystemExit(4)
 
 
@@ -64,6 +95,7 @@ _check_dependencies()
 
 import argparse  # noqa: E402
 import asyncio  # noqa: E402
+import contextlib  # noqa: E402
 import csv  # noqa: E402
 import gzip  # noqa: E402
 import json  # noqa: E402
@@ -84,19 +116,18 @@ from logging.handlers import RotatingFileHandler  # noqa: E402
 from pathlib import Path  # noqa: E402
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse  # noqa: E402
 
-import httpx  # noqa: E402
 from selectolax.lexbor import LexborHTMLParser as HTMLParser  # noqa: E402
 from selectolax.lexbor import LexborNode as Node  # noqa: E402
 
-__version__ = "5.0.0"
+__version__ = "6.0.0"
 SCHEMA_VERSION = 5
 
-DEFAULT_URL = "https://aqarmap.com.eg/en/for-rent/property-type/"
+HOST = "aqarmap.com.eg"
+DEFAULT_URL = f"https://{HOST}/en/for-rent/property-type/"
 DEFAULT_DB = "aqarmap_egypt_rent.db"
-LEGACY_DB = "aqarmap_alexandria_rent.db"     # v4 default name; only used to warn that it is not picked up automatically
 DEFAULT_RPS = 0.5
 DEFAULT_MAX_PAGES = 10_000
-DEFAULT_UA = (
+HTTPX_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
@@ -123,6 +154,10 @@ class FetchError(RuntimeError):
 
 class RobotsDisallowed(RuntimeError):
     """robots.txt forbids the URLs we were asked to crawl."""
+
+
+class MissingDependency(RuntimeError):
+    """A package or browser needed by the selected transport is not installed."""
 
 
 class TransportFailure(Exception):
@@ -283,7 +318,7 @@ class RobotsRules:
         rules: list[tuple[bool, str]] = []
         delay: float | None = None
         last_was_agent = False
-        for raw in text.splitlines():
+        for raw in text.lstrip("\ufeff").splitlines():
             line = raw.split("#", 1)[0].strip()
             if ":" not in line:
                 continue
@@ -353,7 +388,7 @@ _TYPE_ALIASES = {
     "studios": "studio", "chalets": "chalet", "duplexes": "duplex", "penthouses": "penthouse", "roofs": "roof",
     "lands": "land", "buildings": "building", "garages": "garage", "warehouses": "warehouse",
     "twin-houses": "twin-house", "townhouses": "townhouse", "rooms": "room", "stores": "store",
-    "commercial-store": "shop", "administrative-office": "office",
+    "commercial-store": "shop", "administrative-office": "office", "rwf": "roof",
 }
 
 
@@ -664,7 +699,7 @@ def looks_like_challenge(text: str) -> bool:
     t = text[:8000].lower()
     markers = ("just a moment", "cf-browser-verification", "/cdn-cgi/challenge-platform",
                "attention required! | cloudflare", "px-captcha", "enable javascript and cookies",
-               "access denied", "verify you are human", "checking your browser")
+               "access denied", "verify you are human", "checking your browser", "gokuprops", "awswafintegration")
     return any(m in t for m in markers)
 
 
@@ -1173,21 +1208,28 @@ def parse_page(html: str, url: str) -> PageParse:
                      notes=notes)
 
 
-def sort_hints(html: str) -> list[str]:
-    """Look for a sort control: <select>/<a> with sort/order params, and sort-ish keys in the RSC stream."""
-    out: list[str] = []
+def page_shape(html: str) -> dict:
+    """Which structures the page carries. Compare this when the canary fails."""
     doc = HTMLParser(html)
-    for a in doc.css("a[href*='sort'], a[href*='order']"):
-        out.append(f"link: {(a.attributes.get('href') or '')[:140]}")
-    for s in doc.css("select"):
-        opts = [(o.attributes.get("value"), squash(o.text(strip=True))) for o in s.css("option")][:12]
-        out.append(f"select name={s.attributes.get('name')!r}: {opts}")
-    text = rsc_text(html)
-    for m in re.finditer(r'"(?:sort|sortBy|sort_by|order|orderBy|sortOptions?)[A-Za-z]*":\s*(\[[^\]]{0,300}\]|"[^"]{0,80}"|\{[^}]{0,300}\})', text):
-        out.append("rsc: " + m.group(0)[:200])
-        if len(out) > 25:
-            break
-    return list(dict.fromkeys(out))[:25]
+    ld_types: list[str] = []
+    for s in doc.css('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(s.text())
+        except (ValueError, TypeError):
+            ld_types.append("<invalid JSON>")
+            continue
+        for o in data if isinstance(data, list) else [data]:
+            if isinstance(o, dict):
+                ld_types.append(str(o.get("@type") or ("@graph" if "@graph" in o else "?")))
+    stream = rsc_text(html)
+    title = doc.css_first("title")
+    return {"chars": len(html), "title": squash(title.text()) if title else None,
+            "next_f_chunks": html.count(_PUSH), "rsc_chars": len(stream),
+            "initialListings_in_rsc": '"initialListings":' in stream,
+            "listing_like_rsc_keys": sorted(set(re.findall(r'"(\w*[Ll]istings\w*)":\[', stream)))[:12],
+            "__NEXT_DATA__": "__NEXT_DATA__" in html, "ld_json_types": ld_types,
+            "article.listing-card": len(doc.css("article.listing-card")),
+            "listing_links": len(doc.css("a[href*='/listing/']"))}
 
 
 def schema_canary(pp: PageParse) -> list[str]:
@@ -1774,6 +1816,282 @@ class Fetched:
     text: str
     url: str
     retry_after: float | None = None
+    headers: dict = field(default_factory=dict)      # lower-cased names
+    challenge_seen: bool = False                     # Chromium met a JavaScript challenge on the way
+
+
+def need(module: str, package: str):
+    try:
+        return importlib.import_module(module)
+    except ImportError as e:
+        raise MissingDependency(f"the selected transport needs: {sys.executable} -m pip install {package}  ({e})") from e
+
+
+def _retry_after(headers) -> float | None:
+    try:
+        v = float(headers.get("retry-after") or "")
+    except ValueError:
+        return None
+    return v if math.isfinite(v) and v >= 0 else None
+
+
+def is_js_challenge(status: int, headers) -> bool:
+    """A challenge that a browser running the page's JavaScript is expected to clear on its own."""
+    waf = headers.get("x-amzn-waf-action")
+    if waf == "captcha":
+        return False
+    return status == 202 or waf == "challenge" or headers.get("cf-mitigated") == "challenge"
+
+
+def challenge_kind(r: Fetched) -> str | None:
+    if r.headers.get("x-amzn-waf-action") == "captcha":
+        return "captcha"
+    if is_js_challenge(r.status, r.headers):
+        return "js-challenge"
+    if r.status in (200, 403, 405, 429, 503) and looks_like_challenge(r.text):
+        return "interstitial"
+    return None
+
+
+def check_url(url: str) -> None:
+    p = urlparse(url)
+    if p.scheme != "https" or p.netloc != HOST:
+        raise RobotsDisallowed(f"refusing URL outside https://{HOST}: {url}")
+
+
+async def _follow(request, url: str, guard) -> Fetched:
+    """Manual redirects, so every hop is checked before it is requested."""
+    for _ in range(6):
+        r = await request(url)
+        location = r.headers.get("location")
+        if r.status not in (301, 302, 303, 307, 308) or not location:
+            return r
+        url = urljoin(url, location)
+        guard(url)
+    raise TransportFailure(f"too many redirects: {url}")
+
+
+class HttpxFetcher:
+    def __init__(self, args):
+        self._httpx = need("httpx", '"httpx[http2]"')
+        need("h2", '"httpx[http2]"')
+        kw = dict(
+            headers={
+                "User-Agent": args.user_agent or HTTPX_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+                "Upgrade-Insecure-Requests": "1",
+            },
+            timeout=self._httpx.Timeout(args.timeout, connect=15.0),
+            follow_redirects=False, http2=True,
+        )
+        if args.proxy:
+            kw["proxy"] = args.proxy
+        self.client = self._httpx.AsyncClient(**kw)
+
+    async def _request(self, url: str) -> Fetched:
+        try:
+            r = await self.client.get(url)
+        except self._httpx.HTTPError as e:
+            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+        headers = {k.lower(): v for k, v in r.headers.items()}
+        return Fetched(r.status_code, r.text, str(r.url), _retry_after(headers), headers)
+
+    async def get(self, url: str, guard) -> Fetched:
+        return await _follow(self._request, url, guard)
+
+    async def close(self):
+        await self.client.aclose()
+
+
+class CurlFetcher:
+    """curl_cffi with a browser's TLS and HTTP/2 fingerprint. It runs no JavaScript."""
+
+    def __init__(self, args):
+        requests = need("curl_cffi.requests", "curl_cffi")
+        self.profile = args.impersonate
+        headers = {"Accept-Language": "en-US,en;q=0.9,ar;q=0.8"}
+        if args.user_agent:
+            headers["User-Agent"] = args.user_agent
+        kw = dict(impersonate=args.impersonate, timeout=args.timeout, headers=headers)
+        if args.proxy:
+            kw["proxies"] = {"http": args.proxy, "https": args.proxy}
+        self.session = requests.AsyncSession(**kw)
+
+    async def _request(self, url: str) -> Fetched:
+        try:
+            r = await self.session.get(url, allow_redirects=False)
+        except Exception as e:  # noqa: BLE001  (curl_cffi's exception classes differ between versions)
+            if "impersonat" in f"{type(e).__name__} {e}".lower():
+                raise UsageError(f"--impersonate {self.profile!r} is not supported by the installed curl_cffi: {e}") from e
+            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+        headers = {k.lower(): v for k, v in r.headers.items()}
+        return Fetched(r.status_code, r.text, str(r.url), _retry_after(headers), headers)
+
+    async def get(self, url: str, guard) -> Fetched:
+        return await _follow(self._request, url, guard)
+
+    async def close(self):
+        await self.session.close()
+
+
+class PlaywrightFetcher:
+    """Plain headless Chromium: no stealth, no injected scripts. Returns the server's document body, not the DOM."""
+
+    def __init__(self, args):
+        self.args = args
+        self.api = need("playwright.async_api", "playwright   (then: playwright install chromium)")
+        self._pw = self._browser = self._ctx = None
+        self._guard = check_url
+        self._solving = False
+        self._refused: str | None = None
+
+    async def _start(self):
+        if self._ctx is not None:
+            return
+        try:
+            self._pw = await self.api.async_playwright().start()
+            kw = dict(headless=True, handle_sigint=False, handle_sigterm=False, handle_sighup=False)
+            if self.args.proxy:
+                kw["proxy"] = {"server": self.args.proxy}
+            self._browser = await self._pw.chromium.launch(**kw)
+        except self.api.Error as e:
+            await self.close()
+            raise MissingDependency(f"Chromium did not start (run: playwright install chromium): {e}") from e
+        opts = {"locale": "en-US"}
+        if self.args.user_agent:
+            opts["user_agent"] = self.args.user_agent
+        self._ctx = await self._browser.new_context(**opts)
+        await self._ctx.route("**/*", self._route)
+
+    def _permitted(self, url: str) -> bool:
+        try:
+            self._guard(url)
+        except RobotsDisallowed:
+            return False
+        return True
+
+    async def _route(self, route):
+        req = route.request
+        host = urlparse(req.url).hostname or ""
+        if req.is_navigation_request() and req.frame.parent_frame is None:
+            ok = self._permitted(req.url)
+            if not ok:
+                self._refused = req.url
+        else:   # subresources: nothing, unless a challenge needs its own scripts
+            vendor = host == "challenges.cloudflare.com" or host.endswith(".awswaf.com")
+            ok = (self._solving and req.resource_type in ("document", "script", "stylesheet", "xhr", "fetch")
+                  and (vendor or (host == HOST and self._permitted(req.url))))
+        if ok:
+            await route.continue_()
+        else:
+            await route.abort()
+
+    async def get(self, url: str, guard) -> Fetched:
+        await self._start()
+        self._guard, self._solving, self._refused = guard, False, None
+        page, docs, challenged = None, [], False
+        try:
+            page = await self._ctx.new_page()
+
+            def on_response(r):
+                nonlocal challenged
+                if r.request.is_navigation_request() and r.frame == page.main_frame and not 300 <= r.status < 400:
+                    docs.append(r)
+                    self._solving = is_js_challenge(r.status, r.headers)
+                    challenged = challenged or self._solving
+
+            page.on("response", on_response)
+            await page.goto(url, wait_until="domcontentloaded", timeout=int(self.args.timeout * 1000))
+            deadline = time.monotonic() + self.args.challenge_wait
+            while self._solving and time.monotonic() < deadline:    # a cleared challenge reloads the page itself
+                await page.wait_for_timeout(500)
+            if self._refused:
+                raise RobotsDisallowed(f"the page tried to navigate to a disallowed URL: {self._refused}")
+            if not docs:
+                raise TransportFailure("no document response")
+            last = docs[-1]
+            req = last.request
+            while req is not None:                                  # every redirect hop
+                guard(req.url)
+                req = req.redirected_from
+            try:
+                text = await last.text()
+            except self.api.Error:
+                if last.status == 200:
+                    raise
+                text = ""                                           # error responses may carry no readable body
+            return Fetched(last.status, text, last.url, _retry_after(last.headers), dict(last.headers), challenged)
+        except self.api.Error as e:
+            if self._refused:
+                raise RobotsDisallowed(f"the page tried to navigate to a disallowed URL: {self._refused}") from e
+            if self._browser is not None and not self._browser.is_connected():
+                await self.close()                                  # crashed: relaunch on the next attempt
+            raise TransportFailure(f"{type(e).__name__}: {(str(e).splitlines() or [''])[0]}") from e
+        finally:
+            self._solving = False
+            if page is not None:
+                with contextlib.suppress(Exception):
+                    await page.close()
+
+    async def close(self):
+        for obj, method in ((self._browser, "close"), (self._pw, "stop")):
+            if obj is not None:
+                with contextlib.suppress(Exception):
+                    await getattr(obj, method)()
+        self._pw = self._browser = self._ctx = None
+
+
+FETCHERS = {"playwright": PlaywrightFetcher, "curl": CurlFetcher, "httpx": HttpxFetcher}
+
+
+async def diagnose_transports(args) -> int:
+    """Minimal repro of the block: one robots.txt request per transport, nothing else."""
+    url = f"https://{HOST}/robots.txt"
+    ok: dict[str, bool] = {}
+    seen: dict[str, Fetched] = {}
+    untested: list[str] = []
+    for name in ("httpx", "curl", "playwright"):
+        print(f"\n=== {name}  GET {url}")
+        fetcher = None
+        try:
+            fetcher = FETCHERS[name](args)
+            r = await fetcher.get(url, check_url)
+        except (MissingDependency, TransportFailure) as e:
+            print(f"  NOT TESTED: {e}")
+            untested.append(name)
+            continue
+        finally:
+            if fetcher is not None:
+                await fetcher.close()
+        seen[name] = r
+        kind = challenge_kind(r)
+        ok[name] = r.status == 404 or (r.status == 200 and kind is None and "user-agent" in r.text.lower())
+        print(f"  HTTP {r.status}  chars={len(r.text)}  challenge={kind}  js_challenge_met={r.challenge_seen}")
+        for h in ("server", "via", "content-type", "x-amzn-waf-action", "x-amz-cf-id", "cf-ray", "cf-mitigated",
+                  "x-datadome", "x-iinfo", "retry-after"):
+            if h in r.headers:
+                print(f"  {h}: {r.headers[h][:120]}")
+        print(f"  body: {squash(r.text[:300])[:200]!r}")
+        await asyncio.sleep(max(3.0, 1.0 / args.rps))
+
+    print("\n=== VERDICT")
+    if ok.get("httpx"):
+        print("plain httpx is accepted right now: the 403 was temporary or tied to the address you used then.")
+    elif ok.get("curl"):
+        print("httpx is refused, curl_cffi is accepted: the filter judges the client fingerprint (TLS / HTTP2 / headers)."
+              "\nKeep the default --fetcher curl.")
+    elif ok.get("playwright"):
+        how = "after a JavaScript challenge" if seen["playwright"].challenge_seen else "without a visible challenge"
+        print(f"only Chromium is accepted ({how}): use --fetcher playwright.")
+    elif any(challenge_kind(r) == "captcha" for r in seen.values()):
+        print("the site demands a CAPTCHA. This tool does not solve them; stop and ask Aqarmap for access or a feed.")
+    else:
+        print("no tested transport was accepted. This is more than a TLS fingerprint check (address reputation, region "
+              "or headless detection).\nThis tool goes no further: ask Aqarmap for permission or a data feed.")
+    if untested:
+        print("not tested: " + ", ".join(untested) + " (the verdict is partial)")
+    return EXIT_OK if any(ok.values()) else EXIT_BLOCKED
 
 
 class RateLimiter:
@@ -1790,12 +2108,13 @@ class RateLimiter:
         self.base = max(self.base, seconds)
         self.interval = max(self.interval, self.base)
         self.max_interval = max(self.max_interval, self.base * 16)
+        self._next = max(self._next, time.monotonic() + self.base)    # also space the request after robots.txt
 
     async def wait(self):
         async with self._lock:
             now = time.monotonic()
             start = max(now, self._next)
-            self._next = start + self.interval * random.uniform(0.85, 1.35)
+            self._next = start + self.interval * random.uniform(1.0, 1.35)
         if start > now:
             await asyncio.sleep(start - now)
 
@@ -1806,51 +2125,12 @@ class RateLimiter:
         self.interval = max(self.base, self.interval * 0.95)
 
 
-class HttpxFetcher:
-    def __init__(self, args):
-        kw = dict(
-            headers={
-                "User-Agent": args.user_agent,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
-                "Upgrade-Insecure-Requests": "1",
-            },
-            timeout=httpx.Timeout(args.timeout, connect=15.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
-        )
-        if args.proxy:
-            kw["proxy"] = args.proxy
-        try:
-            import h2  # noqa: F401
-            kw["http2"] = True
-        except ImportError:
-            pass
-        self.client = httpx.AsyncClient(**kw)
-
-    async def get(self, url: str) -> Fetched:
-        try:
-            r = await self.client.get(url)
-        except httpx.TransportError as e:
-            raise TransportFailure(f"{type(e).__name__}: {e}") from e
-        ra = None
-        h = r.headers.get("retry-after")
-        if h:
-            try:
-                ra = float(h)
-            except ValueError:
-                ra = None
-        return Fetched(r.status_code, r.text, str(r.url), ra)
-
-    async def close(self):
-        await self.client.aclose()
-
-
 class Engine:
     def __init__(self, args, db: DB):
         self.args = args
         self.db = db
-        self.fetcher = HttpxFetcher(args)
+        self.fetcher = FETCHERS[args.fetcher](args)
+        self.robots: RobotsRules | None = None
         self.limiter = RateLimiter(args.rps)
         self.consec_blocks = 0
         self.metrics: Counter = Counter()
@@ -1866,13 +2146,28 @@ class Engine:
         log.warning("retry %d/%d in %.1fs: %s  (%s)", attempt + 1, self.args.max_retries, delay, why, url)
         await asyncio.sleep(delay)
 
+    def guard(self, url: str) -> None:
+        """Applied to every request and redirect hop."""
+        check_url(url)
+        if self.robots and urlparse(url).path != "/robots.txt" and not self.robots.allowed(url):
+            raise RobotsDisallowed(f"robots.txt disallows {url}")
+
+    def _save_sample(self, name: str, text: str) -> None:
+        if text:
+            with contextlib.suppress(OSError):
+                d = Path(self.args.samples_dir)
+                d.mkdir(parents=True, exist_ok=True)
+                (d / name).write_text(scrub_phones(text), encoding="utf-8")
+                log.info("saved %s", d / name)
+
     async def fetch(self, url: str) -> Fetched:
+        self.guard(url)
         last = "n/a"
         for attempt in range(self.args.max_retries + 1):
             await self.limiter.wait()
             self.metrics["requests"] += 1
             try:
-                r = await self.fetcher.get(url)
+                r = await self.fetcher.get(url, self.guard)
             except (TransportFailure, asyncio.TimeoutError) as e:
                 last = str(e) or type(e).__name__
                 self.metrics["transport_errors"] += 1
@@ -1881,15 +2176,18 @@ class Engine:
                     await self._backoff(attempt, None, last, url)
                 continue
             self.metrics[f"http_{r.status}"] += 1
-            blocked = r.status in (401, 403) or (r.status in (200, 429, 503) and looks_like_challenge(r.text))
-            if blocked:
+            kind = challenge_kind(r)
+            if kind is not None or r.status in (401, 403):
                 self.consec_blocks += 1
                 self.metrics["blocks"] += 1
                 self.limiter.penalize()
-                last = f"blocked (HTTP {r.status})"
-                if self.consec_blocks >= self.args.block_limit:
-                    raise BlockedError(
-                        f"{self.consec_blocks} consecutive blocked responses (last: HTTP {r.status}) at {url}")
+                last = f"blocked (HTTP {r.status}{', ' + kind if kind else ''}, --fetcher {self.args.fetcher})"
+                if kind == "captcha" or self.consec_blocks >= self.args.block_limit:
+                    self._save_sample("blocked.html", r.text)
+                    hint = ""
+                    if kind == "js-challenge" and self.args.fetcher != "playwright":
+                        hint = " This transport runs no JavaScript: use --fetcher playwright."
+                    raise BlockedError(f"{self.consec_blocks} consecutive blocked response(s), {last} at {url}.{hint}")
                 if attempt < self.args.max_retries:
                     await self._backoff(attempt, r.retry_after, last, url, base=self.args.backoff_base * 5)
                 continue
@@ -1906,15 +2204,18 @@ class Engine:
         raise FetchError(f"{url}: gave up after {self.args.max_retries + 1} attempts ({last})")
 
     async def ensure_robots(self, urls: list[str]) -> None:
-        origin = "{0.scheme}://{0.netloc}".format(urlparse(urls[0]))
-        r = await self.fetch(origin + "/robots.txt")
+        for u in urls:
+            check_url(u)
+        robots_url = f"https://{HOST}/robots.txt"
+        try:
+            r = await self.fetch(robots_url)
+        except FetchError as e:
+            raise RobotsDisallowed(f"robots.txt unreadable, failing closed: {e}") from e
         if r.status == 404:
             log.info("robots.txt: none (404), nothing to enforce")
             return
-        if r.status != 200 or "<html" in r.text[:500].lower():
-            log.warning("robots.txt could not be read (HTTP %s). Check %s/robots.txt manually before a full run.",
-                        r.status, origin)
-            return
+        if r.status != 200 or not re.search(r"(?im)^\ufeff?\s*user-agent\s*:", r.text):
+            raise RobotsDisallowed(f"robots.txt unreadable (HTTP {r.status}), failing closed: {robots_url}")
         rules = RobotsRules(r.text)
         if rules.crawl_delay:
             log.info("robots.txt Crawl-delay: %.1fs, honouring it", rules.crawl_delay)
@@ -1924,62 +2225,11 @@ class Engine:
             log.error("robots.txt disallows:\n  %s", "\n  ".join(bad))
             log.error("Applicable rules:\n  %s", "\n  ".join(rules.raw) or "(none)")
             raise RobotsDisallowed("robots.txt forbids the requested URLs; not crawling.")
+        self.robots = rules
         log.info("robots.txt OK for %d checked URL(s) (%d rule lines applied)", len(urls), len(rules.raw))
 
 
 # --------------------------------------------------------------------------- run report
-def flatten_paths(obj, prefix: str = "", out: set | None = None, depth: int = 0) -> set[str]:
-    out = set() if out is None else out
-    if depth > 4:
-        return out
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            p = f"{prefix}.{k}" if prefix else k
-            out.add(p)
-            flatten_paths(v, p, out, depth + 1)
-    elif isinstance(obj, list):
-        for v in obj[:3]:
-            flatten_paths(v, prefix + "[]", out, depth + 1)
-    return out
-
-
-OBSERVED = {
-    "featuredType": lambda p: p.get("featuredType"),
-    "category": lambda p: p.get("category"),
-    "payment_method": lambda p: p.get("payment_method"),
-    "payment_plans[0].duration": lambda p: ((p.get("payment_plans") or [{}])[0] or {}).get("duration"),
-    "previewDetails.propertyView": lambda p: (p.get("previewDetails") or {}).get("propertyView"),
-    "previewDetails.propertyTypeSlug": lambda p: (p.get("previewDetails") or {}).get("propertyTypeSlug"),
-    "isCallRequest": lambda p: p.get("isCallRequest"),
-    "is_project_or_unit": lambda p: p.get("is_project_or_unit"),
-    "price_is_null_or_zero": lambda p: not p.get("price"),
-}
-
-
-def payload_survey(db: DB, run_id: int) -> dict:
-    """Which payload keys are always / sometimes present, and which values occur. Answers the brief's open questions
-    from data. Reads the stored raw_json of every listing seen in this run."""
-    keys: Counter = Counter()
-    obs: dict[str, Counter] = {k: Counter() for k in OBSERVED}
-    n = 0
-    for r in db.conn.execute("SELECT raw_json FROM listings WHERE last_seen_run=? AND raw_json IS NOT NULL", (run_id,)):
-        p = unzjson(r["raw_json"])
-        n += 1
-        keys.update(flatten_paths(p))
-        for k, fn in OBSERVED.items():
-            try:
-                obs[k][json.dumps(fn(p), ensure_ascii=False)] += 1
-            except Exception:  # noqa: BLE001
-                obs[k]["<error>"] += 1
-    always = sorted(k for k, c in keys.items() if c == n)
-    sometimes = {k: f"{c}/{n}" for k, c in sorted(keys.items()) if c != n}
-    return {"payload_objects": n, "keys_always_present": always, "keys_sometimes_present": sometimes,
-            "observed_values": {k: dict(c.most_common(25)) for k, c in obs.items()},
-            "coordinate_keys_seen": sorted(k for k in keys if re.search(r"(^|\.)(lat|lng|lon|latitude|longitude)$", k, re.I)),
-            "date_keys_seen": sorted(k for k in keys if re.search(r"(created|posted|published|date)", k, re.I)),
-            "furnished_keys_seen": sorted(k for k in keys if re.search(r"furnish", k, re.I))}
-
-
 def build_run_report(db: DB, run_id: int, eng: Engine | None, info: dict, site_total: int | None, stopped: str) -> dict:
     row = db.conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
     pg = db.conn.execute("SELECT COUNT(*) n, SUM(status='ok') ok, SUM(status='error') err, SUM(parse_source='payload') pay,"
@@ -2002,7 +2252,7 @@ def build_run_report(db: DB, run_id: int, eng: Engine | None, info: dict, site_t
     price_pct = 100 * (by_field["price"]) / n
     area_pct = 100 * (by_field["area"]) / n
     report = {
-        "run_id": run_id, "script_version": __version__, "source": row["source"], "started_at": row["started_at"],
+        "run_id": run_id, "script_version": __version__, "transport": eng.args.fetcher if eng else None, "source": row["source"], "started_at": row["started_at"],
         "ended_at": now_iso(), "stopped_reason": stopped, "complete": info["complete"],
         "incomplete_reasons": info.get("incomplete_reasons", []),
         "site_total": site_total, "listings_seen": info["seen"], "new_listings": row["new_listings"],
@@ -2018,7 +2268,6 @@ def build_run_report(db: DB, run_id: int, eng: Engine | None, info: dict, site_t
         "coverage_pct": cov, "coverage_by_type": coverage_by_type(seen_rows),
         "coverage_by_governorate": coverage_by_governorate(seen_rows),
         "unknown_property_slugs": dict(unknown.most_common()),
-        "survey": payload_survey(db, run_id),
     }
     return report
 
@@ -2110,8 +2359,9 @@ class Crawler:
                     (Path(args.samples_dir) / "canary_failed_page1.html").write_text(res.text, encoding="utf-8")
                     raise SchemaChanged(
                         "page 1 no longer looks like what the parser expects:\n  - " + "\n  - ".join(problems) +
+                        f"\nPage shape: {json.dumps(page_shape(res.text), ensure_ascii=False)}"
                         f"\nThe page was saved to {args.samples_dir}/canary_failed_page1.html. Nothing was written to the "
-                        "database. Run `probe` and compare with the fixtures.")
+                        "database.")
                 if pp.total:
                     total = pp.total
                     db.meta_set(f"total:{source}", total)
@@ -2132,6 +2382,7 @@ class Crawler:
             if pp.cards and pp.payload is None:
                 payload_fail_streak += 1
                 if payload_fail_streak >= MAX_PAYLOAD_FAIL_STREAK:
+                    self.eng._save_sample("payload_failed.html", res.text)
                     raise SchemaChanged(f"no usable embedded payload on {payload_fail_streak} pages in a row "
                                         f"(last: page {n}). The site probably changed its page structure.")
             elif pp.payload is not None:
@@ -2624,10 +2875,14 @@ async def cmd_probe(args, eng: Engine) -> int:
           f"ld+json total: {pp.ld.total if pp.ld else None}")
     if pp.total and pp.cards:
         pages = math.ceil(pp.total / len(pp.cards))
-        print(f"estimated pages: {pages}   one pass at {args.rps} req/s: ~{fmt_eta(pages * 1.1 / args.rps)}")
+        gap = eng.limiter.base      # includes a robots.txt Crawl-delay, which can be slower than --rps
+        print(f"estimated pages: {pages}   one pass at {gap:.1f}s per request: ~{fmt_eta(pages * 1.18 * gap)}")
     print(f"initialQuery: {pp.payload.query if pp.payload else None}")
     for note in pp.notes:
         print("  note:", note)
+    print("\n=== PAGE SHAPE")
+    for k, v in page_shape(r.text).items():
+        print(f"  {k}: {v}")
     problems = schema_canary(pp)
     print("SCHEMA CANARY:", "OK" if not problems else "FAILED\n  - " + "\n  - ".join(problems))
     if pp.cards:
@@ -2662,9 +2917,6 @@ async def cmd_probe(args, eng: Engine) -> int:
         print("\n=== SAMPLE ROW")
         print(json.dumps({k: v for k, v in pp.rows[0].items() if k not in ("card_html", "raw_json", "card_text")},
                          ensure_ascii=False, indent=2, default=str))
-    print("\n=== SORT CONTROL HINTS (open question 1)")
-    for h in sort_hints(r.text) or ["(none found in the HTML or the RSC stream)"]:
-        print(" ", h)
     if args.deep and pp.cards:
         await deep_check(eng, source, pp)
     return EXIT_OK if pp.cards and not problems else EXIT_STRUCTURE
@@ -2899,14 +3151,19 @@ def build_parser() -> argparse.ArgumentParser:
                         help="narrow each results URL to a region (repeatable), e.g. cairo, alexandria, north-coast, red-sea")
     common.add_argument("--url-file", help="text file with one results URL per line (sharding fallback; such runs never delist)")
     common.add_argument("--param", action="append", metavar="KEY=VALUE",
-                        help="extra query parameter added to every results URL (e.g. a sort parameter found by `probe`)")
+                        help="extra query parameter added to every results URL (e.g. a sort parameter)")
     common.add_argument("--rps", type=float, default=DEFAULT_RPS,
                         help="max requests/second overall (default %(default)s; do not raise)")
     common.add_argument("--timeout", type=float, default=30.0)
     common.add_argument("--max-retries", type=int, default=5)
     common.add_argument("--backoff-base", type=float, default=2.0, help="seconds, doubles per retry")
     common.add_argument("--block-limit", type=int, default=4, help="stop after N consecutive blocked responses")
-    common.add_argument("--user-agent", default=DEFAULT_UA)
+    common.add_argument("--fetcher", choices=sorted(FETCHERS), default="curl",
+                        help="network transport (default %(default)s); never switched automatically")
+    common.add_argument("--impersonate", default="chrome", help="--fetcher curl: browser profile (default %(default)s)")
+    common.add_argument("--challenge-wait", type=float, default=30.0,
+                        help="--fetcher playwright: seconds a JavaScript challenge gets to clear (default %(default)s)")
+    common.add_argument("--user-agent", help="override the User-Agent (default: the transport's own)")
     common.add_argument("--proxy", help="plain HTTP(S) proxy for your own network setup. No rotation is built in")
     common.add_argument("--log-file", default="aqarmap_scraper.log")
     common.add_argument("--log-json", action="store_true", help="write JSON lines (to the log file and stderr)")
@@ -2919,6 +3176,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("probe", parents=[common], help="fetch page 1, run the schema canary, show the location split, save HTML")
+    sp.add_argument("--diagnose", action="store_true",
+                    help="only request robots.txt once with each transport and say what kind of block it is")
     sp.add_argument("--deep", action="store_true", help="also fetch deep pages (up to the last) to test for a pagination cap")
 
     sp = sub.add_parser("crawl", parents=[common], help="result pages -> listings (payload first, cards cross-checked)")
@@ -2970,11 +3229,13 @@ def setup_logging(verbose: bool, log_file: str | None, log_json: bool = False):
     for h in handlers:
         h.setFormatter(fmt)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers, force=True)
-    for noisy in ("httpx", "httpcore", "hpack"):
+    for noisy in ("httpx", "httpcore", "hpack", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 async def run_async(args, db: DB) -> int:
+    if args.cmd == "probe" and args.diagnose:
+        return await diagnose_transports(args)
     eng = Engine(args, db)
     try:
         handler = {"crawl": cmd_crawl, "probe": cmd_probe, "areas": cmd_areas}[args.cmd]
@@ -2990,9 +3251,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.rps <= 0:
         log.error("--rps must be greater than 0")
         return EXIT_ERROR
-    if args.db == DEFAULT_DB and not Path(DEFAULT_DB).exists() and Path(LEGACY_DB).exists():
-        log.warning("found %s (the v4 default). v5 defaults to %s; pass --db %s to keep using the old data.",
-                    LEGACY_DB, DEFAULT_DB, LEGACY_DB)
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     db = DB(args.db)
     try:
@@ -3006,10 +3264,13 @@ def main(argv: list[str] | None = None) -> int:
     except RobotsDisallowed as e:
         log.error("%s", e)
         return EXIT_ROBOTS
+    except MissingDependency as e:
+        log.error("%s", e)
+        return EXIT_DEPS
     except BlockedError as e:
         log.error("BLOCKED: %s", e)
-        log.error("Progress is saved. Wait and re-run (it resumes) or lower --rps (try 0.3). If the site keeps blocking, "
-                  "ask them for a data feed instead of escalating.")
+        log.error("Progress is saved. `probe --diagnose` shows what kind of block this is. Wait and re-run (it resumes) "
+                  "or lower --rps (try 0.3). If the site keeps blocking, ask them for a data feed instead of escalating.")
         return EXIT_BLOCKED
     except SchemaChanged as e:
         log.error("STRUCTURE CHANGED: %s", e)

@@ -1,6 +1,7 @@
-httpx[http2]>=0.27
+# Required: parser and the default transport
 selectolax>=0.3.21
+curl_cffi>=0.7
 
-# Optional, only needed for `export --format xlsx` and `--format parquet`
+# Only needed for `export --format xlsx` and `--format parquet`
 openpyxl>=3.1
 pyarrow>=15
