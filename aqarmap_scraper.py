@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
 """
-aqarmap_scraper.py - resumable, polite scraper for Aqarmap results pages, Egypt-wide (v6).
+aqarmap_scraper.py - resumable, polite scraper for Aqarmap results pages, Egypt-wide (v7).
 
-Changes since v5
-    * Transport: the default is now curl_cffi with browser TLS impersonation (`--fetcher curl`). v5's httpx client
-      gets HTTP 403, even on robots.txt. `probe --diagnose` on 2026-12-05: httpx 403, headless Chromium 403,
-      curl_cffi 200 (all behind CloudFront, no JavaScript challenge seen). `--fetcher playwright` and
-      `--fetcher httpx` stay as explicit choices. Nothing ever switches transport by itself.
-    * Pacing never goes below the interval: v5's jitter could undercut a robots.txt Crawl-delay by up to 15%.
-    * Property slug "rwf" (seen live) maps to roof.
-    * `probe --diagnose`: minimal repro. One robots.txt request per transport, headers shown, verdict printed.
-    * Challenges are classified (AWS WAF / Cloudflare headers, interstitial text). A CAPTCHA stops the run at once.
-    * robots.txt now fails closed (v5 warned and carried on when it could not be read), every request and redirect
-      is checked, not only pages 1 and 2, and requests are limited to https://aqarmap.com.eg.
-    * --user-agent is unset by default: each browser transport keeps its own (v5 always sent a fixed Chrome 131).
-    * `probe` prints a page-shape report (RSC stream, __NEXT_DATA__, ld+json, cards) in place of the sort hints,
-      so a structure change is visible. The page parser is unchanged from v5 and passed the live canary on 2026-12-05.
-    * Blocked and broken pages are saved to the samples directory.
-    * Removed: the run report's payload "survey", the sort-control hints and the v4 database-name warning.
-    * Unchanged: database schema (v5 data and unfinished cycles carry over), commands, exit codes.
+Changes in v7 (from v6)
+    * Pagination end: the site keeps serving pages past its own total, so a cycle now also ends after
+      `--stop-after-repeat N` (default 5, 0 = off) consecutive pages that hold no id unseen in this cycle. Such a
+      cycle counts as complete if the coverage thresholds pass. This replaces the "same ids as page 1" check.
+      The safety limit past the expected last page dropped from +50% to +10%.
+    * Property types: a slug that is not in the map is now classified by the site's own English type label
+      (previewDetails.propertyTypeTitle) when that label is a known type. Run `reparse` once to backfill.
+    * Fields the results pages mostly do not carry (posted date, furnished, coordinates, amenities, ...) are no
+      longer flagged as defects. Detail pages are still never requested.
+    * Removed: the v2-v4 schema migrations and v4 detail-page columns. Schema is still 5; open an older database
+      once with v6 to migrate it. `reparse` leaves rows holding v4 detail-page data untouched.
+    * Listing columns are defined once, in four groups. Run report, `status`, `probe` and quality output trimmed.
+    * `--passes` is removed. To make two passes, run `crawl` twice (add --refresh if the first did not complete).
+    * `stopped_reason` carries context: the trigger, expected pages and how much of the site total was seen.
+    * `probe --deep` prints type coverage over pages 1, 2, 3 and the expected last page, and reports pages that
+      only repeat earlier ones (a pagination cap), including roughly where the repetition starts.
+    * Types added: seperate-villa (the site's spelling) -> villa, duplex-garden -> duplex, kindergarten,
+      corporate-branch.
+    * The three fetcher classes are one `Fetcher` with a transport field. `--fetcher` is unchanged.
+    * A missing export package now exits 4.
+
+Changes in v6 (from v5)
+    * Default transport is curl_cffi with browser TLS impersonation: on 2026-12-05 httpx and headless Chromium got
+      HTTP 403, curl_cffi got 200. `--fetcher playwright|httpx` stay explicit; nothing switches by itself.
+    * `probe --diagnose`, challenge classification, fail-closed robots.txt checked on every request, pacing that
+      never undercuts Crawl-delay.
 
 Commands
     probe     fetch page 1, save raw HTML to ./samples/, show the page shape, run the schema canary, show
@@ -58,7 +67,8 @@ Design notes
     * Listing detail pages are never requested.
     * A "cycle" is one pass over a source's pages. An unfinished or incomplete cycle resumes (use --refresh to
       start over). After a complete one the next `crawl` starts a fresh snapshot. A cycle only counts as complete
-      when every expected page was fetched, it saw >= 97% of the site total and >= 90% of the previous complete
+      when it reached an end (empty page, repeated ids or the safety limit), fetched every expected page (not
+      required for a repeated-ids end), it saw >= 97% of the site total and >= 90% of the previous complete
       cycle. Only then do misses count.
     * robots.txt is fetched, enforced and fails closed (a 404 means no rules). There is no override flag.
       Chromium follows HTTP redirects itself, so there a redirect target is checked afterwards and a
@@ -104,7 +114,6 @@ import math  # noqa: E402
 import os  # noqa: E402
 import random  # noqa: E402
 import re  # noqa: E402
-import shutil  # noqa: E402
 import sqlite3  # noqa: E402
 import statistics  # noqa: E402
 import time  # noqa: E402
@@ -114,12 +123,13 @@ from dataclasses import dataclass, field  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from logging.handlers import RotatingFileHandler  # noqa: E402
 from pathlib import Path  # noqa: E402
+from typing import Literal  # noqa: E402
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse  # noqa: E402
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser  # noqa: E402
 from selectolax.lexbor import LexborNode as Node  # noqa: E402
 
-__version__ = "6.0.0"
+__version__ = "7.0.0"
 SCHEMA_VERSION = 5
 
 HOST = "aqarmap.com.eg"
@@ -136,6 +146,7 @@ COORD_RANGE = (22.0, 32.0, 24.0, 37.0)   # Egypt sanity range: lat_min, lat_max,
 MIN_SITE_COVERAGE = 0.97          # a cycle is complete only if it saw >= 97% of the site's stated total ...
 MIN_PREV_RATIO = 0.90             # ... and >= 90% of the previous complete cycle's count
 SHARED_COORD_MIN = 15             # >= this many listings on identical coordinates => probable centroid
+DEFAULT_STOP_AFTER_REPEAT = 5     # pages in a row with no unseen id => end of results
 MAX_PAYLOAD_FAIL_STREAK = 5       # pages in a row without a usable payload before the run stops
 
 EXIT_OK, EXIT_ERROR, EXIT_ROBOTS, EXIT_BLOCKED, EXIT_DEPS, EXIT_STRUCTURE, EXIT_EXPORT, EXIT_INCOMPLETE = 0, 1, 2, 3, 4, 5, 6, 7
@@ -369,18 +380,18 @@ class RobotsRules:
 
 
 # --------------------------------------------------------------------------- property types
-# Seeded from what the brief shows ("apartment") plus the usual Aqarmap categories. The payload slug is the
-# source of truth; a slug that is not listed here is stored as NULL, flagged `unknown_property_type`, and kept
-# verbatim in `property_type_raw`. `validate` lists every unknown slug so this set can be completed from data.
+# The payload slug comes first, then the site's own type label. If neither is listed here the type is stored as
+# NULL, flagged `unknown_property_type`, and the slug is kept in `property_type_raw`. `validate` lists those.
 RESIDENTIAL_TYPES = frozenset({
     "apartment", "villa", "duplex", "penthouse", "studio", "chalet", "townhouse", "twin-house", "roof",
     "hotel-apartment", "room", "cabin", "full-floor",
     "furnished-apartment", "furnished-villa", "furnished-duplex", "furnished-penthouse", "furnished-studio",
-    "furnished-chalet",   # slugs of detail pages; `furnished-apartment` is confirmed by the handoff spec
+    "furnished-chalet",
 })
 NON_RESIDENTIAL_TYPES = frozenset({
     "office", "shop", "clinic", "commercial", "administrative", "warehouse", "factory", "land", "building",
     "garage", "pharmacy", "restaurant", "medical", "farm", "villa-land", "whole-building", "showroom", "store",
+    "kindergarten", "corporate-branch",
 })
 CANONICAL_TYPES = RESIDENTIAL_TYPES | NON_RESIDENTIAL_TYPES
 _TYPE_ALIASES = {
@@ -389,6 +400,7 @@ _TYPE_ALIASES = {
     "lands": "land", "buildings": "building", "garages": "garage", "warehouses": "warehouse",
     "twin-houses": "twin-house", "townhouses": "townhouse", "rooms": "room", "stores": "store",
     "commercial-store": "shop", "administrative-office": "office", "rwf": "roof",
+    "seperate-villa": "villa", "separate-villa": "villa", "duplex-garden": "duplex",   # "seperate" is the site's spelling
 }
 
 
@@ -404,14 +416,9 @@ def normalize_type_slug(slug) -> tuple[str | None, str | None]:
 
 
 def type_from_title(title: str | None) -> str | None:
-    """Fallback only when the payload has no type: the title must START with a canonical type word."""
-    if not title:
-        return None
-    m = re.match(r"\s*([A-Za-z][A-Za-z\- ]{2,20}?)\s+for\s+(?:rent|sale)\b", title, re.I)
-    if not m:
-        return None
-    cand = _TYPE_ALIASES.get(m.group(1).strip().lower().replace(" ", "-"), m.group(1).strip().lower().replace(" ", "-"))
-    return cand if cand in CANONICAL_TYPES else None
+    """Last resort when the payload has no type at all: the title must START with a canonical type word."""
+    m = re.match(r"\s*([A-Za-z][A-Za-z\- ]{2,20}?)\s+for\s+(?:rent|sale)\b", title or "", re.I)
+    return normalize_type_slug(m.group(1))[0] if m else None
 
 
 # --------------------------------------------------------------------------- prices
@@ -479,7 +486,6 @@ def _prices_from_text(text: str) -> list[tuple[float, str | None]]:
 class Card:
     id: int
     url: str
-    url_slug: str | None
     title: str | None
     price_amount: float | None
     price_period: str | None
@@ -546,8 +552,6 @@ def parse_card(node: Node, listing_id: int, base_url: str) -> Card:
     listing_anchors = [a for a in anchors if _listing_id(a.attributes.get("href")) == listing_id]
     href = listing_anchors[0].attributes.get("href") if listing_anchors else f"/en/listing/{listing_id}/"
     url = _abs_url(base_url, href)
-    slug_m = re.search(r"/listing/\d+-(?:for-rent|for-sale)-?(.*?)/?$", urlparse(url).path)
-    url_slug = (slug_m.group(1) or None) if slug_m else None
 
     text_spaced = squash(node.text(separator=" ", strip=True))
     text_piped = node.text(separator=" | ", strip=True)
@@ -619,7 +623,7 @@ def parse_card(node: Node, listing_id: int, base_url: str) -> Card:
             image_url = urljoin(base_url, src)
 
     return Card(
-        id=listing_id, url=url, url_slug=url_slug, title=title,
+        id=listing_id, url=url, title=title,
         price_amount=price_amount, price_period=price_period, price_monthly=price_monthly, daily_rate=daily_rate,
         area_sqm=float(area) if area is not None else None,
         beds=int(beds_v) if beds_v is not None else None,
@@ -926,24 +930,6 @@ def jlist(v) -> str | None:
     return json.dumps(v, ensure_ascii=False, separators=(",", ":")) if v else None
 
 
-def norm_attrs(p: dict) -> dict:
-    """`attributes` as one dict. Results pages send {rooms, baths, floor, finishType}; rows stored by v4 can hold a
-    list of {custom_field: {name, label}, value} where only `name` is ASCII."""
-    a = p.get("attributes")
-    if isinstance(a, dict):
-        return dict(a)
-    out: dict = {}
-    for it in a if isinstance(a, list) else []:
-        if not isinstance(it, dict):
-            continue
-        cf = it.get("custom_field") if isinstance(it.get("custom_field"), dict) else {}
-        name = cf.get("name") or it.get("name")
-        if isinstance(name, str) and name:
-            out.setdefault(name, it.get("value"))
-            out.setdefault(re.sub(r"[-_](\w)", lambda m: m.group(1).upper(), name), it.get("value"))   # finish-type -> finishType
-    return out
-
-
 def translation(p: dict, locale: str) -> dict:
     for t in p.get("translations") if isinstance(p.get("translations"), list) else []:
         if isinstance(t, dict) and str(t.get("locale") or "").lower().startswith(locale):
@@ -993,14 +979,18 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     dis: list[tuple] = []
     P: dict = p or {}
     pd_ = P.get("previewDetails") if isinstance(P.get("previewDetails"), dict) else {}
-    attrs = norm_attrs(P)
+    attrs = P.get("attributes") if isinstance(P.get("attributes"), dict) else {}
     user = P.get("user") if isinstance(P.get("user"), dict) else {}
     pt = P.get("property_type") if isinstance(P.get("property_type"), dict) else {}
     sec = P.get("section") if isinstance(P.get("section"), dict) else {}
 
-    def pv(*keys):    # previewDetails first (results pages), then the object itself (detail pages)
+    def pv(*keys):    # previewDetails first, then the object itself
         v = g(pd_, *keys)
         return v if v is not None else g(P, *keys)
+
+    def check(name, payload_value, card_value, tolerance=0.0):
+        if payload_value is not None and card_value is not None and abs(payload_value - card_value) > tolerance:
+            dis.append((name, payload_value, card_value))
 
     lid = P.get("id") if p else card.id
     row["id"] = int(lid)
@@ -1010,12 +1000,14 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     row["url"] = card.url if card and card.url else f"{origin}/en/listing/{lid}-{slug}/"
     row["title"] = clean(P.get("title")) or (card.title if card else None)
 
-    # --- type: payload slug only. Free text is never used.
-    ptype, raw_slug = normalize_type_slug(pd_.get("propertyTypeSlug") if clean(pd_.get("propertyTypeSlug")) else pt.get("slug"))
-    if raw_slug is None:
-        ptype = type_from_title(row["title"]) if row["title"] else None
-    row["property_type"], row["property_type_raw"] = ptype, raw_slug
-    row["property_type_title"] = clean(pd_.get("propertyTypeTitle")) or clean(pt.get("title"))
+    # --- type: payload slug, else the site's own type label. Seller text only when the payload has neither.
+    ptype, raw_slug = normalize_type_slug(clean(pd_.get("propertyTypeSlug")) or pt.get("slug"))
+    type_label = clean(pd_.get("propertyTypeTitle")) or clean(pt.get("title"))
+    if ptype is None:
+        ptype = normalize_type_slug(type_label)[0]
+    if ptype is None and raw_slug is None:
+        ptype = type_from_title(row["title"])
+    row["property_type"], row["property_type_raw"], row["property_type_title"] = ptype, raw_slug, type_label
 
     # --- price. Payment plans are the payload's own statement of the monthly (30 d) and daily (1 d) price.
     call_req = bool(g(P, "isCallRequest", "is_call_request"))
@@ -1032,8 +1024,7 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
             if val is not None and abs(float(val) - amount) < 0.5 and dur in DURATION_PERIOD:
                 period = DURATION_PERIOD[dur]
                 break
-    if pay_price is not None and c_amt is not None and abs(float(pay_price) - c_amt) > 0.5:
-        dis.append(("price", pay_price, c_amt))
+    check("price", pay_price, c_amt, 0.5)
     plan_month, plan_day = plan_price(plans, 30), plan_price(plans, 1)
     mon = plan_month if plan_month is not None else monthly_equiv(amount, period)
     daily = plan_day if plan_day is not None else (amount if period == "day" else (card.daily_rate if card else None))
@@ -1043,8 +1034,7 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     # --- area
     pay_area = to_num(clean(P.get("area"))) if p else None
     c_area = card.area_sqm if card else None
-    if pay_area is not None and c_area is not None and abs(pay_area - c_area) > 0.5:
-        dis.append(("area", pay_area, c_area))
+    check("area", pay_area, c_area, 0.5)
     row["area_sqm"] = float(pay_area) if pay_area is not None else c_area
 
     # --- beds / baths: residential only, raw kept
@@ -1057,10 +1047,8 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     row["beds"] = b if residential else None
     row["baths"] = ba if residential else None
     if p and card:
-        if b is not None and card.beds is not None and b != card.beds:
-            dis.append(("beds", b, card.beds))
-        if ba is not None and card.baths is not None and ba != card.baths:
-            dis.append(("baths", ba, card.baths))
+        check("beds", b, card.beds)
+        check("baths", ba, card.baths)
 
     row["floor"] = clean(attrs.get("floor"))
     row["finish_type"] = clean(attrs.get("finishType"))
@@ -1103,13 +1091,13 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     row["image_url"] = card.image_url if card else None
     row["updated_at"] = pv("updatedAt", "updated_at")
 
-    # --- fields the brief hopes might exist in the payload (taken only when really present)
+    # --- rarely carried by results pages: taken only when really present
     body = {k: v for k, v in P.items() if k != "user"}       # a seller's own created_at is not the listing's posting date
     posted = _find_key(body, _POSTED_KEYS) if p else None
     row["posted_date"] = str(posted) if posted is not None else None
     fur = _find_key(body, _FURNISHED_KEYS) if p else None
     row["furnished"] = ("yes" if fur in (True, 1, "1", "true", "yes") else "no") if fur is not None else (
-        "yes" if isinstance(raw_slug, str) and raw_slug.lower().startswith("furnished-") else None)
+        "yes" if (ptype or "").startswith("furnished-") else None)
     lat, lng = (to_num(_find_key(body, _LAT_KEYS)), to_num(_find_key(body, _LNG_KEYS))) if p else (None, None)
     row["lat"], row["lng"] = (lat, lng) if in_egypt(lat, lng) else (None, None)
     row["payment_method"] = to_int(P.get("payment_method"))
@@ -1255,73 +1243,38 @@ def schema_canary(pp: PageParse) -> list[str]:
     return bad
 
 
-def spec_checks(row: dict) -> list[tuple[str, bool]]:
-    """Structural assertions that hold for ANY row built from a results page."""
-    price = row.get("price_amount")
-    return [
-        ("id is an int", isinstance(row.get("id"), int)),
-        ("url contains the listing id", f"/listing/{row.get('id')}" in (row.get("url") or "")),
-        ("price positive (or call for price)", bool(row.get("is_call_request"))
-         or (isinstance(price, (int, float)) and price > 0)),
-        ("currency set", bool(row.get("currency"))),
-        ("section_slug is for-rent / for-sale", row.get("section_slug") in ("for-rent", "for-sale")),
-        ("no phone number stored in raw_json",
-         not re.search(r"\+\d{6,}", json.dumps(unzjson(row.get("raw_json")), ensure_ascii=False))),
-    ]
-
-
 # --------------------------------------------------------------------------- storage
-LISTING_COLS: list[tuple[str, str]] = [
-    ("id", "INTEGER PRIMARY KEY"), ("url", "TEXT NOT NULL"), ("slug", "TEXT"), ("url_slug", "TEXT"),
-    ("title", "TEXT"),
-    ("property_type", "TEXT"), ("property_type_raw", "TEXT"), ("property_type_title", "TEXT"),
-    ("price_amount", "REAL"), ("price_period", "TEXT"), ("price_monthly", "REAL"), ("daily_rate", "REAL"),
-    ("is_call_request", "INTEGER"), ("currency", "TEXT DEFAULT 'EGP'"),
-    ("area_sqm", "REAL"), ("beds", "INTEGER"), ("baths", "INTEGER"), ("beds_raw", "TEXT"), ("baths_raw", "TEXT"),
-    ("floor", "TEXT"), ("finish_type", "TEXT"), ("year_built", "TEXT"), ("view_code", "INTEGER"),
-    ("district", "TEXT"), ("area_name", "TEXT"), ("district_id", "INTEGER"), ("area_id", "INTEGER"),
-    ("area_parent_id", "INTEGER"), ("location_slug", "TEXT"), ("location", "TEXT"), ("in_compound", "INTEGER"),
-    ("governorate", "TEXT"),
-    ("district_url", "TEXT"), ("area_url", "TEXT"),
-    ("advertiser_id", "INTEGER"), ("advertiser_name", "TEXT"), ("card_advertiser", "TEXT"),
-    ("has_paid_logo", "INTEGER"), ("featured_type", "TEXT"), ("badges", "TEXT"),
-    ("photo_count", "INTEGER"), ("photos", "TEXT"), ("image_url", "TEXT"),
-    ("updated_at", "TEXT"), ("posted_date", "TEXT"), ("furnished", "TEXT"), ("lat", "REAL"), ("lng", "REAL"),
-    ("payment_method", "INTEGER"), ("payment_method_label", "TEXT"), ("payment_duration", "INTEGER"),
-    ("category", "TEXT"), ("has_map", "INTEGER"), ("parse_source", "TEXT"),
-    ("card_text", "TEXT"), ("card_html", "BLOB"), ("raw_json", "BLOB"),
-    ("source", "TEXT"), ("page", "INTEGER"),
-    ("first_seen", "TEXT"), ("last_seen", "TEXT"), ("first_seen_run", "INTEGER"), ("last_seen_run", "INTEGER"),
-    ("active", "INTEGER DEFAULT 1"), ("missed_runs", "INTEGER DEFAULT 0"), ("delisted_run", "INTEGER"),
-    ("flags", "TEXT"),
-    ("detail_status", "TEXT"), ("detail_fetched_at", "TEXT"), ("detail_full_title", "TEXT"),
-    ("detail_posted_date", "TEXT"), ("detail_updated_date", "TEXT"), ("detail_area_sqm", "REAL"),
-    ("detail_beds", "INTEGER"), ("detail_baths", "INTEGER"), ("detail_floor", "TEXT"), ("detail_view", "TEXT"),
-    ("detail_year_built", "TEXT"), ("detail_finishing", "TEXT"), ("detail_furnished", "TEXT"),
-    ("detail_seller_type", "TEXT"), ("detail_payment", "TEXT"), ("detail_lat", "REAL"), ("detail_lng", "REAL"),
-    ("detail_attrs_json", "TEXT"), ("detail_text", "BLOB"),
-]
-# Columns added by schema v4. Order is the order of that migration, not of the export. Some are deprecated since v5.
-NEW_COLS_V4: list[tuple[str, str]] = [
-    ("section_slug", "TEXT"), ("address", "TEXT"), ("description_en", "TEXT"), ("status", "INTEGER"),
-    ("status_label", "TEXT"), ("reference_number", "TEXT"), ("is_featured", "INTEGER"), ("was_featured", "INTEGER"),
-    ("is_hold", "INTEGER"), ("accepts_messages", "INTEGER"), ("has_whatsapp", "INTEGER"), ("video_url", "TEXT"),
-    ("brochure", "TEXT"), ("meta_title", "TEXT"), ("meta_description", "TEXT"), ("price_per_meter", "REAL"),
-    ("seller_type", "INTEGER"), ("seller_active_listings", "INTEGER"), ("seller_score", "REAL"),
-    ("seller_logo_url", "TEXT"), ("seller_photo_url", "TEXT"), ("amenities_codes", "TEXT"),
-    ("payment_plans_json", "TEXT"), ("translations_ar_title", "TEXT"), ("translations_ar_description", "TEXT"),
-    ("translations_ar_address", "TEXT"), ("property_view_label", "TEXT"), ("property_type_amenities_json", "TEXT"),
-    ("date_posted_iso", "TEXT"), ("availability", "TEXT"), ("country", "TEXT"), ("amenities_jsonld", "TEXT"),
-    ("images_jsonld", "TEXT"), ("category_ld", "TEXT"), ("property_type_ld", "TEXT"), ("breadcrumb_path", "TEXT"),
-    ("payload_kind", "TEXT"),
-]
-LISTING_COLS += [*NEW_COLS_V4, ("raw_aux_json", "BLOB"), ("detail_reference", "TEXT"),
-                 ("detail_property_type", "TEXT"), ("detail_reception", "TEXT")]
-# Filled only by the removed detail-page pipeline. Kept so v4 data survives; never written, never exported.
-_DEPRECATED_V4 = ("date_posted_iso", "availability", "country", "amenities_jsonld", "images_jsonld", "category_ld",
-                  "property_type_ld", "breadcrumb_path", "payload_kind")
-DEPRECATED_COLS = [c for c, _ in LISTING_COLS if c.startswith("detail_") or c == "raw_aux_json" or c in _DEPRECATED_V4]
-EXT_PARSE_COLS = [c for c, _ in NEW_COLS_V4 if c not in _DEPRECATED_V4]
+def _cols(spec: str) -> list[tuple[str, str]]:
+    """"a b:REAL" -> [("a", "TEXT"), ("b", "REAL")]"""
+    return [(name, kind or "TEXT") for name, _, kind in (item.partition(":") for item in spec.split())]
+
+
+# A listing, defined once. The group decides what a new sighting does to the column:
+#   CORE  overwritten      EXT, BLOB  kept when the sighting has nothing      STATE  crawl bookkeeping
+_CORE = _cols("""
+    url slug title property_type property_type_raw property_type_title price_amount:REAL price_period
+    price_monthly:REAL daily_rate:REAL is_call_request:INTEGER currency area_sqm:REAL beds:INTEGER baths:INTEGER
+    beds_raw baths_raw floor finish_type year_built view_code:INTEGER governorate district area_name
+    district_id:INTEGER area_id:INTEGER area_parent_id:INTEGER location_slug location in_compound:INTEGER district_url
+    area_url advertiser_id:INTEGER advertiser_name card_advertiser has_paid_logo:INTEGER featured_type badges
+    photo_count:INTEGER photos image_url updated_at posted_date furnished lat:REAL lng:REAL payment_method:INTEGER
+    payment_method_label payment_duration:INTEGER category has_map:INTEGER parse_source card_text""")
+_EXT = _cols("""
+    section_slug address description_en status:INTEGER status_label reference_number is_featured:INTEGER
+    was_featured:INTEGER is_hold:INTEGER accepts_messages:INTEGER has_whatsapp:INTEGER video_url brochure meta_title
+    meta_description price_per_meter:REAL seller_type:INTEGER seller_active_listings:INTEGER seller_score:REAL
+    seller_logo_url seller_photo_url amenities_codes payment_plans_json translations_ar_title
+    translations_ar_description translations_ar_address property_view_label property_type_amenities_json""")
+_BLOB = _cols("card_html:BLOB raw_json:BLOB")
+_STATE = _cols("""source page:INTEGER first_seen last_seen first_seen_run:INTEGER last_seen_run:INTEGER
+    active:INTEGER missed_runs:INTEGER delisted_run:INTEGER flags""")
+_DEFAULTS = {"active": " DEFAULT 1", "missed_runs": " DEFAULT 0"}
+LISTING_COLS = [("id", "INTEGER PRIMARY KEY"),
+                *((c, t + _DEFAULTS.get(c, "")) for c, t in [*_CORE, *_EXT, *_BLOB, *_STATE])]
+CORE_PARSE_COLS = [c for c, _ in _CORE]
+EXT_PARSE_COLS = [c for c, _ in _EXT]
+PARSE_COLS = CORE_PARSE_COLS + EXT_PARSE_COLS
+BLOB_COLS = [c for c, _ in _BLOB]
 OTHER_TABLES: dict[str, list[tuple[str, str]]] = {
     "price_history": [("id", "INTEGER NOT NULL"), ("seen_at", "TEXT NOT NULL"), ("price_amount", "REAL"),
                       ("price_period", "TEXT"), ("price_monthly", "REAL"), ("run_id", "INTEGER")],
@@ -1348,41 +1301,11 @@ CREATE INDEX IF NOT EXISTS idx_listings_governorate ON listings(governorate);
 CREATE INDEX IF NOT EXISTS idx_listings_source_run ON listings(source, last_seen_run);
 """
 
-# Columns rewritten on every sighting / reparse. Crawl-state and deprecated columns are never in these lists.
-# CORE columns are overwritten by every sighting; EXT columns are kept when a sighting has nothing for them.
-CORE_PARSE_COLS = [
-    "url", "slug", "title", "property_type", "property_type_raw", "property_type_title", "price_amount",
-    "price_period", "price_monthly", "daily_rate", "is_call_request", "currency", "area_sqm", "beds", "baths",
-    "beds_raw", "baths_raw", "floor", "finish_type", "year_built", "view_code", "governorate", "district", "area_name",
-    "district_id", "area_id", "area_parent_id", "location_slug", "location", "in_compound", "district_url",
-    "area_url", "advertiser_id", "advertiser_name", "card_advertiser", "has_paid_logo", "featured_type", "badges",
-    "photo_count", "photos", "image_url", "updated_at", "posted_date", "furnished", "lat", "lng", "payment_method",
-    "payment_method_label", "payment_duration", "category", "has_map", "parse_source", "card_text",
-]
-PARSE_COLS = CORE_PARSE_COLS + EXT_PARSE_COLS
-_BLOB_PARSE = ("card_html", "raw_json")   # kept when the new sighting has none (card-only page keeps old raw_json)
-_LOCATION_COLS = ("governorate", "district", "area_name", "district_id", "area_id", "area_parent_id", "location_slug",
-                  "location", "in_compound")
-
-# v2 -> v3 explicit column renames (the v2 detail fields now live under detail_*)
-_V2_RENAMES = {
-    "listings": [("advertiser", "card_advertiser"), ("floor", "detail_floor"), ("view", "detail_view"),
-                 ("year_built", "detail_year_built"), ("finishing", "detail_finishing"),
-                 ("furnished", "detail_furnished"), ("seller_type", "detail_seller_type"),
-                 ("payment", "detail_payment"), ("lat", "detail_lat"), ("lng", "detail_lng"),
-                 ("full_title", "detail_full_title"), ("posted_date", "detail_posted_date"),
-                 ("updated_date", "detail_updated_date"), ("attrs_json", "detail_attrs_json")],
-    "price_history": [("price", "price_monthly")],
-}
-
-
 def _upsert_sql() -> str:
-    state = ["id", "source", "page", "first_seen", "last_seen", "first_seen_run", "last_seen_run", "active",
-             "missed_runs", "delisted_run"]
-    cols = ["id", *PARSE_COLS, *_BLOB_PARSE, *state[1:]]
+    cols = ["id", *PARSE_COLS, *BLOB_COLS, *(c for c, _ in _STATE if c != "flags")]
     sets = [f"{c}=excluded.{c}" for c in CORE_PARSE_COLS]
     sets += [f"{c}=COALESCE(excluded.{c},{c})" for c in EXT_PARSE_COLS]
-    sets += [f"{c}=COALESCE(excluded.{c},{c})" for c in _BLOB_PARSE]
+    sets += [f"{c}=COALESCE(excluded.{c},{c})" for c in BLOB_COLS]
     sets += ["source=excluded.source", "page=excluded.page", "last_seen=excluded.last_seen",
              "last_seen_run=excluded.last_seen_run", "first_seen_run=COALESCE(first_seen_run,excluded.first_seen_run)",
              "active=1", "missed_runs=0", "delisted_run=NULL"]
@@ -1403,122 +1326,32 @@ class DB:
         self._init_schema()
         self.conn.commit()
 
-    # -- schema / migrations
-    def _tables(self) -> set[str]:
-        return {r["name"] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
+    # -- schema
     def _columns(self, table: str) -> set[str]:
         return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
 
-    def _backup(self, version: int) -> str:
-        self.conn.commit()
-        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        dest = f"{self.path}.bak-v{version}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        shutil.copy2(self.path, dest)
-        log.warning("database backed up to %s before migrating v%d -> v%d", dest, version, SCHEMA_VERSION)
-        return dest
-
-    def _add_missing_columns(self, name: str, cols: list[tuple[str, str]]) -> None:
-        have = self._columns(name)
-        for c, d in cols:
-            if c not in have:
-                d2 = d.replace("NOT NULL", "").replace("PRIMARY KEY", "").replace("AUTOINCREMENT", "").strip()
-                self.conn.execute(f"ALTER TABLE {name} ADD COLUMN {c} {d2 or 'TEXT'}")
-                log.info("migrated: added %s.%s", name, c)
-
-    def _migrate_2_to_3(self) -> None:
-        for table, renames in _V2_RENAMES.items():
-            if table not in self._tables():
-                continue
-            have = self._columns(table)
-            for old, new in renames:
-                if old in have and new not in have:
-                    self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
-        if "listings" in self._tables():
-            # v2 stored free text from the title here. It cannot be trusted; the payload slug replaces it.
-            self.conn.execute("UPDATE listings SET property_type=NULL WHERE property_type IS NOT NULL")
-            log.warning("v2 property_type values were cleared (they came from seller-written titles). "
-                        "Run a fresh `crawl` to fill them from the payload.")
-
-    def _migrate_3_to_4(self) -> None:
-        """v3 -> v4: the detail-page columns. Nothing existing is touched. The new columns are back-filled from the
-        payload objects already stored in raw_json (results pages carry many of the same fields)."""
-        if "listings" not in self._tables():
-            return
-        self._add_missing_columns("listings", LISTING_COLS)
-        sets = ", ".join(f"{c}=?" for c in EXT_PARSE_COLS)
-        n = skipped = 0
-        for r in self.conn.execute("SELECT id, url, card_html, raw_json FROM listings "
-                                   "WHERE raw_json IS NOT NULL").fetchall():
-            try:
-                row = rebuild_from_stored(r)
-            except Exception as e:  # noqa: BLE001
-                skipped += 1
-                log.warning("v4 back-fill skipped listing %s: %s", r["id"], e)
-                continue
-            if row:
-                self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", [*[row.get(c) for c in EXT_PARSE_COLS], r["id"]])
-                n += 1
-        log.info("migrated v3 -> v4: back-filled %d listing(s) from stored payloads%s", n,
-                 f" ({skipped} skipped)" if skipped else "")
-        log.warning("v4+ also improves existing columns (coordinates from center_lat/center_lng, daily_rate and "
-                    "price_monthly from payment plans). Run `reparse` once (no network) to apply that to old rows.")
-
-    def _migrate_4_to_5(self) -> None:
-        """v4 -> v5: the governorate column. Location columns are re-derived from the stored payload / card, and
-        coordinates that the old Alexandria box rejected are recovered. A stored value is never replaced by NULL,
-        and coordinates are only filled where empty. No network."""
-        if "listings" not in self._tables():
-            return
-        self._add_missing_columns("listings", LISTING_COLS)
-        sets = [f"{c}=COALESCE(?,{c})" for c in _LOCATION_COLS] + ["lat=COALESCE(lat,?)", "lng=COALESCE(lng,?)"]
-        n = skipped = 0
-        ids = [r[0] for r in self.conn.execute("SELECT id FROM listings WHERE raw_json IS NOT NULL OR card_html IS NOT NULL")]
-        for lid in ids:                      # one row at a time: the blobs of a large database do not fit in memory
-            r = self.conn.execute("SELECT id, url, card_html, raw_json, payload_kind, raw_aux_json FROM listings "
-                                  "WHERE id=?", (lid,)).fetchone()
-            try:
-                row = rebuild_from_stored(r)
-            except Exception as e:  # noqa: BLE001
-                skipped += 1
-                log.warning("v5 back-fill skipped listing %s: %s", lid, e)
-                continue
-            if not row:
-                continue
-            legacy = r["payload_kind"] == "detail" or r["raw_aux_json"] is not None
-            row_sets = ([f"{c}=COALESCE({c},?)" for c in _LOCATION_COLS] + sets[len(_LOCATION_COLS):]) if legacy else sets
-            self.conn.execute(f"UPDATE listings SET {', '.join(row_sets)} WHERE id=?",
-                              [*[row.get(c) for c in _LOCATION_COLS], row.get("lat"), row.get("lng"), lid])
-            n += 1
-        missing = self.conn.execute("SELECT COUNT(*) FROM listings WHERE governorate IS NULL").fetchone()[0]
-        log.info("migrated v4 -> v5: location back-filled on %d listing(s); %d still have no governorate%s", n, missing,
-                 f" ({skipped} skipped)" if skipped else "")
-
-    MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4, 4: _migrate_4_to_5}   # key = version being migrated FROM
-
     def _init_schema(self) -> None:
-        tables = self._tables()
-        if "meta" in tables:
-            r = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            ver = int(r["value"]) if r else (2 if "listings" in tables else 0)
-        else:
-            ver = 2 if "listings" in tables else 0
-        if ver > SCHEMA_VERSION:
-            raise SystemExit(f"database schema v{ver} is newer than this script (v{SCHEMA_VERSION}). Update the script.")
-        if 0 < ver < SCHEMA_VERSION:
-            self._backup(ver)
-            v = ver
-            while v < SCHEMA_VERSION:
-                self.MIGRATIONS[v](self)
-                v += 1
-        all_tables = {"listings": LISTING_COLS, **OTHER_TABLES}
-        for name, cols in all_tables.items():
-            ddl = ", ".join(f"{c} {d}" for c, d in cols)
-            self.conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({ddl})")
-            self._add_missing_columns(name, cols)
+        tables = {r["name"] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() \
+            if "meta" in tables else None
+        version = int(row["value"]) if row else (2 if "listings" in tables else None)
+        if version is not None and version != SCHEMA_VERSION:
+            hint = "Update the script." if version > SCHEMA_VERSION else \
+                "Back it up, open it once with v6 (`status`) to migrate, then use this version."
+            raise UsageError(f"{self.path}: database schema v{version}, this script needs v{SCHEMA_VERSION}. {hint}")
+        for name, cols in {"listings": LISTING_COLS, **OTHER_TABLES}.items():
+            self.conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({', '.join(f'{c} {d}' for c, d in cols)})")
         self.conn.executescript(STATIC_INDEXES)
-        self.conn.execute("INSERT INTO meta(key,value) VALUES('schema_version',?) "
-                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(SCHEMA_VERSION),))
+        self.conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+
+    def v4_detail_ids(self) -> set[int]:
+        """Rows enriched by v4's removed detail pipeline. They cannot be rebuilt from results pages."""
+        have = self._columns("listings")
+        tests = [t for c, t in (("payload_kind", "payload_kind='detail'"), ("raw_aux_json", "raw_aux_json IS NOT NULL"))
+                 if c in have]
+        if not tests:
+            return set()
+        return {r[0] for r in self.conn.execute(f"SELECT id FROM listings WHERE {' OR '.join(tests)}")}
 
     def close(self):
         self.conn.commit()
@@ -1564,7 +1397,7 @@ class DB:
         return self.new_run("crawl", source), False
 
     def finalize_cycle(self, source: str, run_id: int, natural_end: bool, site_total: int | None, expected_pages: int | None,
-                       delist_after: int, allow_delist: bool) -> dict:
+                       delist_after: int, allow_delist: bool, repeat_end: bool = False) -> dict:
         seen = self.conn.execute("SELECT COUNT(*) FROM listings WHERE last_seen_run=?", (run_id,)).fetchone()[0]
         errors = self.conn.execute("SELECT COUNT(*) FROM pages WHERE source=? AND status='error'", (source,)).fetchone()[0]
         ok_pages = self.conn.execute("SELECT COUNT(*) FROM pages WHERE source=? AND status='ok'", (source,)).fetchone()[0]
@@ -1576,7 +1409,7 @@ class DB:
             reasons.append("cycle did not reach the natural end of results")
         if errors:
             reasons.append(f"{errors} page error(s)")
-        if expected_pages is not None and ok_pages < expected_pages:
+        if not repeat_end and expected_pages is not None and ok_pages < expected_pages:
             reasons.append(f"fetched {ok_pages} of {expected_pages} expected pages")
         if site_total and seen < MIN_SITE_COVERAGE * site_total:
             reasons.append(f"saw {seen} of {site_total} ({100 * seen / site_total:.1f}%), need >= {MIN_SITE_COVERAGE:.0%}")
@@ -1627,7 +1460,7 @@ class DB:
             if self.conn.execute("SELECT 1 FROM listings WHERE id=?", (r["id"],)).fetchone() is None:
                 new += 1
             self.record_price(r, ts, run_id)
-            d = {c: r.get(c) for c in ["id", *PARSE_COLS, *_BLOB_PARSE]}
+            d = {c: r.get(c) for c in ["id", *PARSE_COLS, *BLOB_COLS]}
             d.update(source=source, page=page, first_seen=ts, last_seen=ts, first_seen_run=run_id, last_seen_run=run_id,
                      active=1, missed_runs=0, delisted_run=None)
             self.conn.execute(UPSERT_LISTING, d)
@@ -1638,10 +1471,9 @@ class DB:
                               (run_id, lid, f, str(pv), str(cv)))
         return new
 
-    def update_parse_cols(self, r: dict, fill_only: bool = False) -> None:
-        """Offline rewrite of one row's parsed columns. fill_only keeps every stored value and fills NULLs only (rows
-        that carry data from the removed detail pipeline, which cannot be rebuilt)."""
-        sets = ", ".join(f"{c}=COALESCE({c},?)" if fill_only else f"{c}=?" for c in PARSE_COLS)
+    def update_parse_cols(self, r: dict) -> None:
+        """Offline rewrite of one row's parsed columns."""
+        sets = ", ".join(f"{c}=?" for c in PARSE_COLS)
         self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", [*[r.get(c) for c in PARSE_COLS], r["id"]])
 
     def record_price(self, r: dict, ts: str, run_id: int | None) -> None:
@@ -1657,30 +1489,15 @@ class DB:
 
     def stats(self) -> dict:
         q = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
-        residential = ",".join(f"'{t}'" for t in sorted(RESIDENTIAL_TYPES))
+        count = lambda where: q(f"SELECT COUNT(*) FROM listings WHERE {where}")  # noqa: E731
+        residential = f"property_type IN ({','.join(repr(t) for t in sorted(RESIDENTIAL_TYPES))})"
         return {
-            "listings": q("SELECT COUNT(*) FROM listings"),
-            "active": q("SELECT COUNT(*) FROM listings WHERE active=1"),
-            "delisted": q("SELECT COUNT(*) FROM listings WHERE active=0"),
-            "with_price": q("SELECT COUNT(*) FROM listings WHERE price_monthly IS NOT NULL"),
-            "with_area": q("SELECT COUNT(*) FROM listings WHERE area_sqm IS NOT NULL"),
-            "with_type": q("SELECT COUNT(*) FROM listings WHERE property_type IS NOT NULL"),
-            "with_governorate": q("SELECT COUNT(*) FROM listings WHERE governorate IS NOT NULL"),
-            "with_location": q("SELECT COUNT(*) FROM listings WHERE location IS NOT NULL"),
-            "with_coords": q("SELECT COUNT(*) FROM listings WHERE lat IS NOT NULL AND lng IS NOT NULL"),
-            "with_title": q("SELECT COUNT(*) FROM listings WHERE title IS NOT NULL"),
-            "with_photo_count": q("SELECT COUNT(*) FROM listings WHERE photo_count IS NOT NULL"),
-            "with_advertiser_name": q("SELECT COUNT(*) FROM listings WHERE advertiser_name IS NOT NULL"),
-            "residential": q(f"SELECT COUNT(*) FROM listings WHERE property_type IN ({residential})"),
-            "residential_with_beds": q("SELECT COUNT(*) FROM listings WHERE beds IS NOT NULL"),
-            "residential_with_baths": q("SELECT COUNT(*) FROM listings WHERE baths IS NOT NULL"),
-            "card_only_rows": q("SELECT COUNT(*) FROM listings WHERE parse_source='card'"),
-            "pages_ok": q("SELECT COUNT(*) FROM pages WHERE status='ok'"),
-            "pages_error": q("SELECT COUNT(*) FROM pages WHERE status='error'"),
-            "raw_pages": q("SELECT COUNT(*) FROM raw_pages"),
+            "listings": count("1"), "active": count("active=1"), "delisted": count("active=0"),
+            "with_price": count("price_monthly IS NOT NULL"), "with_area": count("area_sqm IS NOT NULL"),
+            "with_type": count("property_type IS NOT NULL"), "with_governorate": count("governorate IS NOT NULL"),
+            "residential": count(residential), "residential_with_beds": count(f"{residential} AND beds IS NOT NULL"),
+            "card_only_rows": count("parse_source='card'"),
             "price_changes": q("SELECT COUNT(*) FROM (SELECT id FROM price_history GROUP BY id HAVING COUNT(*)>1)"),
-            "with_amenities": q("SELECT COUNT(*) FROM listings WHERE amenities_codes IS NOT NULL"),
-            "with_payment_plans": q("SELECT COUNT(*) FROM listings WHERE payment_plans_json IS NOT NULL"),
         }
 
     def governorate_counts(self) -> list[tuple[str, int, int]]:
@@ -1691,10 +1508,6 @@ class DB:
 
 
 # --------------------------------------------------------------------------- validation
-def _json_nonempty(v) -> bool:
-    return bool(v) and v not in ("[]", "null", "{}")
-
-
 def compute_flags(rows: list[dict]) -> dict[int, list[str]]:
     """Data-quality flags per listing id. Pure function over dict rows (see load_rows)."""
     flags: dict[int, list[str]] = {r["id"]: [] for r in rows}
@@ -1720,18 +1533,6 @@ def compute_flags(rows: list[dict]) -> dict[int, list[str]]:
             f.append("no_area")
         if r.get("governorate") is None:
             f.append("no_governorate")
-        if not _json_nonempty(r.get("amenities_codes")):
-            f.append("no_amenities")
-        if r.get("translations_ar_title") is None and r.get("translations_ar_description") is None:
-            f.append("no_translations_ar")
-        if r.get("seller_score") is None:
-            f.append("no_seller_score")
-        if not _json_nonempty(r.get("payment_plans_json")):
-            f.append("no_payment_plans")
-        if r.get("posted_date") is None:
-            f.append("no_date_posted")
-        if r.get("reference_number") is None:
-            f.append("no_reference_number")
     groups: dict = defaultdict(list)
     for r in rows:
         area = r.get("area_sqm")
@@ -1783,8 +1584,7 @@ def flag_counts(flags: dict[int, list[str]]) -> dict[str, int]:
     return dict(sorted(c.items(), key=lambda kv: -kv[1]))
 
 
-COVERAGE_FIELDS = ("price_monthly", "area_sqm", "beds", "baths", "floor", "finish_type", "advertiser_name", "photo_count",
-                   "posted_date", "amenities_codes")
+COVERAGE_FIELDS = ("price_monthly", "area_sqm", "beds", "baths", "floor", "finish_type", "advertiser_name", "photo_count")
 
 
 def _pct(rows: list[dict], field_: str) -> float:
@@ -1805,7 +1605,7 @@ def coverage_by_type(rows: list[dict]) -> dict[str, dict]:
 
 def coverage_by_governorate(rows: list[dict]) -> dict[str, dict]:
     return {g_: {"n": len(rs), "price": _pct(rs, "price_monthly"), "area": _pct(rs, "area_sqm"),
-                 "type": _pct(rs, "property_type"), "coords": _pct(rs, "lat")}
+                 "type": _pct(rs, "property_type")}
             for g_, rs in _grouped(rows, "governorate")}
 
 
@@ -1871,81 +1671,74 @@ async def _follow(request, url: str, guard) -> Fetched:
     raise TransportFailure(f"too many redirects: {url}")
 
 
-class HttpxFetcher:
-    def __init__(self, args):
-        self._httpx = need("httpx", '"httpx[http2]"')
-        need("h2", '"httpx[http2]"')
-        kw = dict(
-            headers={
-                "User-Agent": args.user_agent or HTTPX_UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
-                "Upgrade-Insecure-Requests": "1",
-            },
-            timeout=self._httpx.Timeout(args.timeout, connect=15.0),
-            follow_redirects=False, http2=True,
-        )
-        if args.proxy:
-            kw["proxy"] = args.proxy
-        self.client = self._httpx.AsyncClient(**kw)
-
-    async def _request(self, url: str) -> Fetched:
-        try:
-            r = await self.client.get(url)
-        except self._httpx.HTTPError as e:
-            raise TransportFailure(f"{type(e).__name__}: {e}") from e
-        headers = {k.lower(): v for k, v in r.headers.items()}
-        return Fetched(r.status_code, r.text, str(r.url), _retry_after(headers), headers)
-
-    async def get(self, url: str, guard) -> Fetched:
-        return await _follow(self._request, url, guard)
-
-    async def close(self):
-        await self.client.aclose()
+def _fetched(status: int, text: str, url, headers, challenged: bool = False) -> Fetched:
+    headers = {k.lower(): v for k, v in headers.items()}
+    return Fetched(status, text, str(url), _retry_after(headers), headers, challenged)
 
 
-class CurlFetcher:
-    """curl_cffi with a browser's TLS and HTTP/2 fingerprint. It runs no JavaScript."""
+class Fetcher:
+    """One transport, chosen explicitly. curl: curl_cffi with a browser's TLS / HTTP2 fingerprint, no JavaScript.
+    playwright: plain headless Chromium, no stealth, returns the server's document body. httpx: plain client."""
 
-    def __init__(self, args):
-        requests = need("curl_cffi.requests", "curl_cffi")
-        self.profile = args.impersonate
-        headers = {"Accept-Language": "en-US,en;q=0.9,ar;q=0.8"}
-        if args.user_agent:
-            headers["User-Agent"] = args.user_agent
-        kw = dict(impersonate=args.impersonate, timeout=args.timeout, headers=headers)
-        if args.proxy:
-            kw["proxies"] = {"http": args.proxy, "https": args.proxy}
-        self.session = requests.AsyncSession(**kw)
-
-    async def _request(self, url: str) -> Fetched:
-        try:
-            r = await self.session.get(url, allow_redirects=False)
-        except Exception as e:  # noqa: BLE001  (curl_cffi's exception classes differ between versions)
-            if "impersonat" in f"{type(e).__name__} {e}".lower():
-                raise UsageError(f"--impersonate {self.profile!r} is not supported by the installed curl_cffi: {e}") from e
-            raise TransportFailure(f"{type(e).__name__}: {e}") from e
-        headers = {k.lower(): v for k, v in r.headers.items()}
-        return Fetched(r.status_code, r.text, str(r.url), _retry_after(headers), headers)
-
-    async def get(self, url: str, guard) -> Fetched:
-        return await _follow(self._request, url, guard)
-
-    async def close(self):
-        await self.session.close()
-
-
-class PlaywrightFetcher:
-    """Plain headless Chromium: no stealth, no injected scripts. Returns the server's document body, not the DOM."""
-
-    def __init__(self, args):
-        self.args = args
-        self.api = need("playwright.async_api", "playwright   (then: playwright install chromium)")
-        self._pw = self._browser = self._ctx = None
+    def __init__(self, args, transport: Literal["curl", "playwright", "httpx"]):
+        self.args, self.transport = args, transport
+        self._pw = self._browser = self._ctx = self._client = None
         self._guard = check_url
         self._solving = False
         self._refused: str | None = None
+        if transport == "curl":
+            requests = need("curl_cffi.requests", "curl_cffi")
+            headers = {"Accept-Language": "en-US,en;q=0.9,ar;q=0.8"}
+            if args.user_agent:
+                headers["User-Agent"] = args.user_agent
+            kw = dict(impersonate=args.impersonate, timeout=args.timeout, headers=headers)
+            if args.proxy:
+                kw["proxies"] = {"http": args.proxy, "https": args.proxy}
+            self._client = requests.AsyncSession(**kw)
+        elif transport == "httpx":
+            self._httpx = need("httpx", '"httpx[http2]"')
+            need("h2", '"httpx[http2]"')
+            kw = dict(headers={"User-Agent": args.user_agent or HTTPX_UA,
+                               "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                               "Accept-Language": "en-US,en;q=0.9,ar;q=0.8", "Upgrade-Insecure-Requests": "1"},
+                      timeout=self._httpx.Timeout(args.timeout, connect=15.0), follow_redirects=False, http2=True)
+            if args.proxy:
+                kw["proxy"] = args.proxy
+            self._client = self._httpx.AsyncClient(**kw)
+        else:
+            self.api = need("playwright.async_api", "playwright   (then: playwright install chromium)")
 
+    async def get(self, url: str, guard) -> Fetched:
+        if self.transport == "playwright":
+            return await self._playwright_request(url, guard)
+        return await _follow(self._curl_request if self.transport == "curl" else self._httpx_request, url, guard)
+
+    async def close(self):
+        if self.transport == "curl":
+            await self._client.close()
+        elif self.transport == "httpx":
+            await self._client.aclose()
+        else:
+            await self._stop_browser()
+
+    # -- curl / httpx
+    async def _curl_request(self, url: str) -> Fetched:
+        try:
+            r = await self._client.get(url, allow_redirects=False)
+        except Exception as e:  # noqa: BLE001  (curl_cffi's exception classes differ between versions)
+            if "impersonat" in f"{type(e).__name__} {e}".lower():
+                raise UsageError(f"--impersonate {self.args.impersonate!r} is not supported by the installed curl_cffi: {e}") from e
+            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+        return _fetched(r.status_code, r.text, r.url, r.headers)
+
+    async def _httpx_request(self, url: str) -> Fetched:
+        try:
+            r = await self._client.get(url)
+        except self._httpx.HTTPError as e:
+            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+        return _fetched(r.status_code, r.text, r.url, r.headers)
+
+    # -- playwright
     async def _start(self):
         if self._ctx is not None:
             return
@@ -1956,7 +1749,7 @@ class PlaywrightFetcher:
                 kw["proxy"] = {"server": self.args.proxy}
             self._browser = await self._pw.chromium.launch(**kw)
         except self.api.Error as e:
-            await self.close()
+            await self._stop_browser()
             raise MissingDependency(f"Chromium did not start (run: playwright install chromium): {e}") from e
         opts = {"locale": "en-US"}
         if self.args.user_agent:
@@ -1987,7 +1780,7 @@ class PlaywrightFetcher:
         else:
             await route.abort()
 
-    async def get(self, url: str, guard) -> Fetched:
+    async def _playwright_request(self, url: str, guard) -> Fetched:
         await self._start()
         self._guard, self._solving, self._refused = guard, False, None
         page, docs, challenged = None, [], False
@@ -2021,12 +1814,12 @@ class PlaywrightFetcher:
                 if last.status == 200:
                     raise
                 text = ""                                           # error responses may carry no readable body
-            return Fetched(last.status, text, last.url, _retry_after(last.headers), dict(last.headers), challenged)
+            return _fetched(last.status, text, last.url, last.headers, challenged)
         except self.api.Error as e:
             if self._refused:
                 raise RobotsDisallowed(f"the page tried to navigate to a disallowed URL: {self._refused}") from e
             if self._browser is not None and not self._browser.is_connected():
-                await self.close()                                  # crashed: relaunch on the next attempt
+                await self._stop_browser()                          # crashed: relaunch on the next attempt
             raise TransportFailure(f"{type(e).__name__}: {(str(e).splitlines() or [''])[0]}") from e
         finally:
             self._solving = False
@@ -2034,7 +1827,7 @@ class PlaywrightFetcher:
                 with contextlib.suppress(Exception):
                     await page.close()
 
-    async def close(self):
+    async def _stop_browser(self):
         for obj, method in ((self._browser, "close"), (self._pw, "stop")):
             if obj is not None:
                 with contextlib.suppress(Exception):
@@ -2042,7 +1835,7 @@ class PlaywrightFetcher:
         self._pw = self._browser = self._ctx = None
 
 
-FETCHERS = {"playwright": PlaywrightFetcher, "curl": CurlFetcher, "httpx": HttpxFetcher}
+TRANSPORTS = ("curl", "playwright", "httpx")
 
 
 async def diagnose_transports(args) -> int:
@@ -2055,7 +1848,7 @@ async def diagnose_transports(args) -> int:
         print(f"\n=== {name}  GET {url}")
         fetcher = None
         try:
-            fetcher = FETCHERS[name](args)
+            fetcher = Fetcher(args, name)
             r = await fetcher.get(url, check_url)
         except (MissingDependency, TransportFailure) as e:
             print(f"  NOT TESTED: {e}")
@@ -2129,7 +1922,7 @@ class Engine:
     def __init__(self, args, db: DB):
         self.args = args
         self.db = db
-        self.fetcher = FETCHERS[args.fetcher](args)
+        self.fetcher = Fetcher(args, args.fetcher)
         self.robots: RobotsRules | None = None
         self.limiter = RateLimiter(args.rps)
         self.consec_blocks = 0
@@ -2230,46 +2023,33 @@ class Engine:
 
 
 # --------------------------------------------------------------------------- run report
-def build_run_report(db: DB, run_id: int, eng: Engine | None, info: dict, site_total: int | None, stopped: str) -> dict:
-    row = db.conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-    pg = db.conn.execute("SELECT COUNT(*) n, SUM(status='ok') ok, SUM(status='error') err, SUM(parse_source='payload') pay,"
-                         "SUM(parse_source='card') card, SUM(id_match=0) idm, SUM(ld_match=0) ldm, SUM(n_disagree) dis "
-                         "FROM pages WHERE source=?", (row["source"],)).fetchone()
-    seen_rows = [dict(r) for r in db.conn.execute(      # no blobs: a national run is tens of thousands of rows
-        f"SELECT {','.join(['id', *PARSE_COLS])} FROM listings WHERE last_seen_run=?", (run_id,))]
-    n = len(seen_rows) or 1
-    cov = {f: round(100 * sum(r.get(f) is not None for r in seen_rows) / n, 2)
-           for f in ("title", "price_monthly", "area_sqm", "governorate", "location", "photo_count", "advertiser_name",
-                     "property_type", "advertiser_id", "finish_type", "floor", "photos", "updated_at", "posted_date",
-                     "furnished", "lat", "amenities_codes", "seller_score", "payment_plans_json", "translations_ar_title",
-                     "reference_number", "address")}
-    res = [r for r in seen_rows if r.get("property_type") in RESIDENTIAL_TYPES]
-    cov["beds_residential"] = round(100 * sum(r["beds"] is not None for r in res) / len(res), 2) if res else None
-    cov["baths_residential"] = round(100 * sum(r["baths"] is not None for r in res) / len(res), 2) if res else None
-    dis = [dict(r) for r in db.conn.execute("SELECT id, field, payload_value, card_value FROM disagreements WHERE run_id=?", (run_id,))]
-    by_field = Counter(d["field"] for d in dis)
-    unknown = Counter(r["property_type_raw"] for r in seen_rows if r.get("property_type") is None and r.get("property_type_raw"))
-    price_pct = 100 * (by_field["price"]) / n
-    area_pct = 100 * (by_field["area"]) / n
-    report = {
-        "run_id": run_id, "script_version": __version__, "transport": eng.args.fetcher if eng else None, "source": row["source"], "started_at": row["started_at"],
-        "ended_at": now_iso(), "stopped_reason": stopped, "complete": info["complete"],
-        "incomplete_reasons": info.get("incomplete_reasons", []),
-        "site_total": site_total, "listings_seen": info["seen"], "new_listings": row["new_listings"],
-        "delisted_this_run": info["delisted"], "prev_complete_seen": info.get("prev_complete_seen"),
-        "pages": {"expected": info.get("expected_pages"), "ok": pg["ok"] or 0, "errors": pg["err"] or 0,
-                  "parsed_from_payload": pg["pay"] or 0, "fell_back_to_cards": pg["card"] or 0,
-                  "payload_card_id_mismatch": pg["idm"] or 0, "ldjson_card_id_mismatch": pg["ldm"] or 0},
-        "engine": dict(eng.metrics) if eng else {},
-        "retries": (eng.metrics["retries"] if eng else 0), "blocks": (eng.metrics["blocks"] if eng else 0),
-        "payload_vs_card": {"disagreements_total": len(dis), "by_field": dict(by_field),
-                            "price_disagree_pct": round(price_pct, 3), "area_disagree_pct": round(area_pct, 3),
-                            "listed": dis},
-        "coverage_pct": cov, "coverage_by_type": coverage_by_type(seen_rows),
-        "coverage_by_governorate": coverage_by_governorate(seen_rows),
-        "unknown_property_slugs": dict(unknown.most_common()),
+def build_run_report(db: DB, run_id: int, eng: Engine, info: dict, site_total: int | None, stopped: str) -> dict:
+    run = db.conn.execute("SELECT source, started_at, new_listings FROM runs WHERE id=?", (run_id,)).fetchone()
+    cards_only = db.conn.execute("SELECT COUNT(*) FROM pages WHERE source=? AND parse_source='card'",
+                                 (run["source"],)).fetchone()[0]
+    rows = [dict(r) for r in db.conn.execute(
+        "SELECT price_monthly, area_sqm, property_type, property_type_raw, property_type_title, governorate "
+        "FROM listings WHERE last_seen_run=?", (run_id,))]
+    dis = db.conn.execute("SELECT field, COUNT(*) c FROM disagreements WHERE run_id=? GROUP BY field", (run_id,))
+    return {
+        "run_id": run_id, "script_version": __version__, "transport": eng.args.fetcher, "source": run["source"],
+        "started_at": run["started_at"], "ended_at": now_iso(), "stopped_reason": stopped,
+        "complete": info["complete"], "incomplete_reasons": info["incomplete_reasons"], "site_total": site_total,
+        "listings_seen": info["seen"], "new_listings": run["new_listings"], "delisted": info["delisted"],
+        "pages": {"ok": info["ok_pages"], "errors": info["page_errors"], "expected": info["expected_pages"],
+                  "fell_back_to_cards": cards_only},
+        "requests": dict(eng.metrics),
+        "payload_vs_card_disagreements": {r["field"]: r["c"] for r in dis},
+        "coverage_pct": {f: _pct(rows, f) for f in ("price_monthly", "area_sqm", "property_type", "governorate")}
+        if rows else {},
+        "unknown_property_slugs": unknown_types(rows),
     }
-    return report
+
+
+def unknown_types(rows: list[dict]) -> dict[str, int]:
+    """"slug (site label)" -> rows, for slugs that could not be classified."""
+    return dict(Counter(f"{r['property_type_raw']} ({r.get('property_type_title') or 'no label'})" for r in rows
+                        if r.get("property_type") is None and r.get("property_type_raw")).most_common())
 
 
 def write_run_report(report: dict, runs_dir: str) -> Path:
@@ -2283,6 +2063,12 @@ def write_run_report(report: dict, runs_dir: str) -> Path:
 
 
 # --------------------------------------------------------------------------- crawl
+def stop_context(trigger: str, expected: int | None, seen: int, total: int | None) -> str:
+    """The persisted stopped_reason: what ended the cycle and how far it had got."""
+    share = f", {100 * seen / total:.1f}%" if total else ""
+    return f"{trigger} (of ~{expected or '?'} expected pages; {seen} of ~{total or '?'} site total{share})"
+
+
 class Crawler:
     def __init__(self, eng: Engine):
         self.eng = eng
@@ -2304,28 +2090,35 @@ class Crawler:
         db, args = self.db, self.args
         total = int(db.meta_get(f"total:{source}") or 0) or None
         per_page = int(db.meta_get(f"per_page:{source}") or 0) or None
-        first_row = db.page_row(source, 1)
-        first_ids = set(json.loads(first_row["ids"])) if first_row and first_row["ids"] else None
+        cycle_ids: set[int] = set()      # every id met in this cycle, rebuilt in page order on resume
+        repeats, repeat_end = 0, False   # consecutive pages without an unseen id
+
+        def count_repeats(ids) -> None:
+            nonlocal repeats
+            repeats = 0 if set(ids) - cycle_ids else repeats + 1
+            cycle_ids.update(ids)
+
         first_query = db.meta_get(f"query:{source}")
         n, new_total, pages_done, errors_in_row, payload_fail_streak = 1, 0, 0, 0, 0
         started = time.monotonic()
-        stopped = "reached --max-pages"
+        stopped = ""
         natural = False
         expected = math.ceil(total / per_page) if total and per_page else None
 
         while True:
             limit, by_total = args.max_pages, False
-            # `expected` is only an estimate (page 1 can carry extra promoted cards), and on thousands of pages it drifts
-            # by far more than a fixed 5. The first empty page ends the cycle; this limit is only a safety net.
-            slack = max(5, expected // 2) if expected else 0
+            # `expected` is only an estimate and the site serves pages beyond it. An empty page or repeated ids end
+            # the cycle; this limit is the safety net.
+            slack = max(10, expected // 10) if expected else 0
             if expected and expected + slack < limit:
                 limit, by_total = expected + slack, True
             if n > limit:
-                stopped = "reached expected last page" if by_total else "reached --max-pages"
+                stopped = f"safety limit {slack} pages past the expected last page" if by_total else f"reached --max-pages {args.max_pages}"
                 natural = by_total
                 break
             row = db.page_row(source, n)
             if row and row["status"] == "ok" and n != 1:   # page 1 is always re-fetched: it is the schema canary
+                count_repeats(json.loads(row["ids"] or "[]"))
                 n += 1
                 continue
 
@@ -2335,15 +2128,16 @@ class Crawler:
                 db.record_page(source, n, "empty", 0, [], f"http {res.status}")
                 db.commit()
                 natural = not (expected and n <= expected)
-                stopped = f"HTTP {res.status} at page {n} (end of results)"
+                stopped = f"HTTP {res.status} at page {n}, end of results"
                 break
             if res.status != 200:
                 db.record_page(source, n, "error", 0, None, f"http {res.status}")
                 db.commit()
                 errors_in_row += 1
+                repeats = 0
                 log.error("page %d: HTTP %d", n, res.status)
                 if n == 1:   # without page 1 there is no schema canary: write nothing from deeper pages
-                    stopped = f"HTTP {res.status} on page 1 (check the URL / --governorate)"
+                    stopped = f"HTTP {res.status} on page 1, check the URL / --governorate"
                     break
                 if errors_in_row >= 3:
                     stopped = "3 consecutive page errors"
@@ -2413,21 +2207,12 @@ class Crawler:
                     break
 
             ids = [c.id for c in pp.cards]
-            if n > 1 and first_ids and set(ids) == first_ids:
-                db.record_page(source, n, "wrap", len(ids), ids)
-                db.commit()
-                log.warning("page %d returned the same listings as page 1 (pagination wraps).", n)
-                natural = False
-                stopped = f"pagination wraps at page {n}"
-                break
-
             if args.save_raw:
                 db.save_raw_page(source, n, run_id, res.text)
             new = db.upsert_rows(source, n, pp.rows, pp.disagreements, run_id)
             db.record_page(source, n, "ok", len(ids), ids, pp=pp)
             db.commit()
-            if n == 1:
-                first_ids = set(ids)
+            count_repeats(ids)
             errors_in_row = 0
             new_total += new
             pages_done += 1
@@ -2436,10 +2221,16 @@ class Crawler:
             eta = (expected - n) / rate if rate and expected else float("nan")
             log.info("page %d/%s  cards=%d new=%d disagree=%d src=%s db=%d  eta=%s", n, expected or "?", len(ids), new,
                      len(pp.disagreements), pp.parse_source, db.count_listings(), fmt_eta(eta))
+            if args.stop_after_repeat and repeats >= args.stop_after_repeat:
+                stopped = f"repeating ids on pages {n - repeats + 1}-{n}"
+                natural = repeat_end = True
+                break
             n += 1
 
-        info = db.finalize_cycle(source, run_id, natural, total, expected, args.delist_after, allow_delist)
+        info = db.finalize_cycle(source, run_id, natural, total, expected, args.delist_after, allow_delist, repeat_end)
         prev_new = db.conn.execute("SELECT new_listings FROM runs WHERE id=?", (run_id,)).fetchone()[0] or 0
+        stopped = stop_context(stopped, expected, info["seen"], total)
+        log.info("stopped: %s", stopped)
         db.end_run(run_id, status="finished", complete=int(info["complete"]), site_total=total, stopped_reason=stopped,
                    seen=info["seen"], new_listings=prev_new + new_total, stats_json=json.dumps(info))
         report = build_run_report(db, run_id, self.eng, info, total, stopped)
@@ -2477,7 +2268,7 @@ _COL_SPEC: dict[str, list[tuple]] = {
         ("payment_plans_json", "Payment plans", "string", "payload payment_plans", "JSON list of every plan: duration (days), price, deposit, down payment...", "no plans / call for price"),
     ],
     "Property": [
-        ("property_type", "Type", "string", "payload property_type.slug / previewDetails.propertyTypeSlug", "Canonical property type slug", "slug missing or not in the canonical set (see Flags)"),
+        ("property_type", "Type", "string", "payload type slug, else the site's type label", "Canonical property type", "neither the slug nor the site's type label is a known type (see Flags)"),
         ("property_type_raw", "Type (raw slug)", "string", "payload", "Slug exactly as the site sent it", "no data"),
         ("area_sqm", "Area (m²)", "float64", "payload area, card fallback", "Area in square metres", "no data"),
         ("beds", "Beds", "int64", "payload attributes.rooms", "Bedrooms, residential types only", "non-residential type, unknown type or no data"),
@@ -2489,7 +2280,7 @@ _COL_SPEC: dict[str, list[tuple]] = {
         ("year_built", "Year built", "string", "payload", "Year built", "empty in the payload"),
         ("view_code", "View code", "int64", "payload property_view", "Numeric view code; no mapping is assumed", "no data"),
         ("property_view_label", "View label", "string", "payload property_view_label", "Raw i18n label key, e.g. label.property_view.main_street", "no data"),
-        ("furnished", "Furnished", "string", "payload flag or furnished-* type slug", "yes / no", "not available from any source"),
+        ("furnished", "Furnished", "string", "payload flag or furnished-* type", "yes / no", "usually empty: results pages rarely say"),
         ("amenities_codes", "Amenities (unit)", "string", "payload amenities", "JSON list of the amenity codes this unit actually has", "none listed"),
         ("property_type_amenities_json", "Amenities allowed for type", "string", "payload property_type.amenities", "JSON list of every amenity the TYPE allows. Context only, never a union with the unit's amenities", "no data"),
         ("description_en", "Description (EN)", "string", "payload description", "English description (often a template sentence)", "no data"),
@@ -2503,12 +2294,12 @@ _COL_SPEC: dict[str, list[tuple]] = {
         ("district_id", "District ID", "int64", "payload location.parent", "Location id of the district", "parent is a group such as 'Compounds in X'"),
         ("area_id", "Area ID", "int64", "payload location.id", "Location id of the area", "listing sits at district level"),
         ("address", "Address", "string", "payload address", "Street address as written, comma separated", "no data"),
-        ("lat", "Lat", "float64", "payload lat / center_lat", "Latitude within 22..32; blank in exports when many listings share the point", "no coordinates or centroid"),
+        ("lat", "Lat", "float64", "payload lat / center_lat", "Latitude within 22..32; blank in exports when many listings share the point", "usually empty: results pages rarely carry coordinates"),
         ("lng", "Lng", "float64", "payload lng / center_lng", "Longitude, same rules as Lat", "no coordinates or centroid"),
     ],
     "Advertiser": [
-        ("advertiser_id", "Advertiser ID", "int64", "payload user.id", "Aqarmap user id of the advertiser (the spec's seller.id)", "no data (never means owner)"),
-        ("advertiser_name", "Advertiser", "string", "payload user.fullName / full_name, card logo fallback", "Advertiser display name (the spec's seller.full_name)", "no data (never means owner)"),
+        ("advertiser_id", "Advertiser ID", "int64", "payload user.id", "Aqarmap user id of the advertiser", "no data (never means owner)"),
+        ("advertiser_name", "Advertiser", "string", "payload user.fullName / full_name, card logo fallback", "Advertiser display name", "no data (never means owner)"),
         ("has_paid_logo", "Paid logo", "int64", "payload user.has_active_logo_service", "1 if the agency pays for the card logo", "no data"),
         ("seller_type", "Seller type code", "int64", "payload user.user_type", "Numeric seller code (1 = agency, inferred; no mapping is published)", "no data"),
         ("seller_active_listings", "Seller active listings", "int64", "payload user.activeListingsCount", "Seller's listing counter. The page's other counter (topSellerData) has different semantics and is not stored", "no data"),
@@ -2532,7 +2323,7 @@ _COL_SPEC: dict[str, list[tuple]] = {
     ],
     "Dates": [
         ("updated_at", "Updated at", "string", "payload updated_at", "Last update, ISO with offset. Not the posting date", "no data"),
-        ("posted_date", "Posted", "string", "payload, if present", "Posting date. Never filled from updated_at", "not available from any source"),
+        ("posted_date", "Posted", "string", "payload, if present", "Posting date. Never filled from updated_at", "usually empty: results pages do not carry it"),
     ],
     "Translations / SEO": [
         ("translations_ar_title", "Title (AR)", "string", "payload translations[ar].title", "Arabic title", "no Arabic translation"),
@@ -2553,8 +2344,7 @@ _COL_GROUP = {c[0]: grp for grp, cols in _COL_SPEC.items() for c in cols}
 _JSON_COLS = {"amenities_codes", "property_type_amenities_json", "payment_plans_json"}
 EXPORT_COLUMNS = [(k, h) for k, h, *_ in _COLS]
 TEXT_COLS = {k for k, _, t, *_ in _COLS if t == "string" and k not in ("url", "photos", "first_seen", "last_seen")}
-_LOAD_COLS = [c for c, _ in LISTING_COLS
-              if c not in ("card_html", "card_text", "raw_json") and c not in DEPRECATED_COLS]
+_LOAD_COLS = [c for c, _ in LISTING_COLS if c not in ("card_html", "card_text", "raw_json")]
 
 
 def load_rows(db: DB) -> list[dict]:
@@ -2622,11 +2412,7 @@ def export_jsonl(rows: list[dict], path: Path):
 
 
 def export_parquet(rows: list[dict], path: Path):
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except ImportError as e:
-        raise SystemExit("Parquet needs pyarrow: pip install pyarrow") from e
+    pa, pq = need("pyarrow", "pyarrow"), need("pyarrow.parquet", "pyarrow")
     types = {"int64": pa.int64(), "float64": pa.float64(), "string": pa.string(), "bool": pa.bool_()}
     schema = pa.schema([(k, types[t]) for k, _, t, *_ in _COLS])   # list columns are already JSON strings
     data = {k: [r.get(k) for r in rows] for k, *_ in _COLS}
@@ -2638,6 +2424,7 @@ XLSX_MAX_LINKS = 65_000   # Excel allows 65,530 hyperlinks per sheet; later rows
 
 
 def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict):
+    need("openpyxl", "openpyxl")
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -2712,9 +2499,6 @@ def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict):
         c.font = Font(bold=True)
     for k, h, t, src, meaning, nulls in _COLS:
         dd.append([_COL_GROUP[k], k, h, t, src, meaning, nulls])
-    for k in DEPRECATED_COLS:
-        dd.append(["Deprecated (not exported)", k, "-", "-", "removed detail-page pipeline",
-                   "Kept in the database so v4 data survives; no longer written", "-"])
     for col, w in zip("ABCDEFG", (18, 28, 24, 9, 46, 80, 52), strict=True):
         dd.column_dimensions[col].width = w
     dd.freeze_panes = "A2"
@@ -2755,13 +2539,10 @@ def load_sources(args) -> list[str]:
 
 def print_quality(stats: dict):
     n = stats["listings"] or 1
-    pct = lambda k: f"{stats[k]} ({100 * stats[k] / n:.0f}%)"  # noqa: E731
-    res = stats["residential"] or 1
-    log.info("quality: listings=%d active=%d  price=%s  area=%s  type=%s  governorate=%s  location=%s  photos=%s  advertiser=%s  "
-             "beds(residential)=%d/%d  baths(residential)=%d/%d  card_only=%d",
+    pct = lambda k: f"{100 * stats[k] / n:.0f}%"  # noqa: E731
+    log.info("listings=%d active=%d  price=%s area=%s type=%s governorate=%s  beds(residential)=%d/%d  card_only=%d",
              stats["listings"], stats["active"], pct("with_price"), pct("with_area"), pct("with_type"),
-             pct("with_governorate"), pct("with_location"), pct("with_photo_count"), pct("with_advertiser_name"), stats["residential_with_beds"],
-             res, stats["residential_with_baths"], res, stats["card_only_rows"])
+             pct("with_governorate"), stats["residential_with_beds"], stats["residential"], stats["card_only_rows"])
 
 
 def refresh_flags(db: DB) -> dict[str, int]:
@@ -2777,44 +2558,49 @@ async def cmd_crawl(args, eng: Engine) -> int:
     await eng.ensure_robots([u for s in sources for u in (page_url(s, 1), page_url(s, 2))])
     crawler = Crawler(eng)
     allow_delist = len(sources) == 1 and not args.url_file
-    log.info("%d source(s), max %.2f request(s)/second", len(sources), args.rps)
+    log.info("%d source(s), max %.2f request(s)/second", len(sources), 1 / eng.limiter.base)
     code = EXIT_OK
-    passes = max(1, args.passes)
-    for p in range(passes):
-        if p:
-            log.info("=== pass %d of %d ===", p + 1, passes)
-        results = []
-        for s in sources:
-            log.info("crawling %s", s)
-            results.append(await crawler.crawl_source(s, allow_delist))
-        for r in results:
-            rep = r["report"]
-            log.info("source done: stopped: %s | new: %d | in DB: %d | site says: %s | cycle complete: %s | delisted now: %d "
-                     "| payload-vs-card disagreements: %d (price %.2f%%, area %.2f%%) | report: %s",
-                     r["stopped"], r["new"], r["in_db"], r["site_total"], "yes" if r["complete"] else "NO", r["delisted"],
-                     rep["payload_vs_card"]["disagreements_total"], rep["payload_vs_card"]["price_disagree_pct"],
-                     rep["payload_vs_card"]["area_disagree_pct"], r["report_path"])
-            if not r["complete"]:
-                for why in r["incomplete_reasons"]:
-                    log.warning("  not complete: %s", why)
-                if r["natural"] and not r["page_errors"]:
-                    log.warning("  re-running resumes this cycle and skips pages already fetched; add --refresh to take "
-                                "a new snapshot")
-            # coverage advice only when the cycle actually ran to its natural end
-            if r["natural"] and r["site_total"] and r["seen"] < 0.95 * r["site_total"]:
-                log.warning("cycle ended naturally but saw only %d of ~%d listings (%.0f%%). Inventory shifts while crawling; "
-                            "run another pass (--passes 2).", r["seen"], r["site_total"], 100 * r["seen"] / r["site_total"])
-            if not r["natural"] and "pagination" in r["stopped"]:
-                log.warning("results ended early. If `probe --deep` shows the site now caps pagination, shard with "
-                            "`areas` + `--url-file` (fallback path, no delisting).")
-            if not r["complete"] and "max-pages" not in r["stopped"]:
-                code = EXIT_INCOMPLETE
-        if not all(r["complete"] for r in results):
-            break
+    results = []
+    for src in sources:
+        log.info("crawling %s", src)
+        results.append(await crawler.crawl_source(src, allow_delist))
+    for r in results:
+        log.info("source done: %s | new %d | complete: %s | delisted %d | report: %s", r["stopped"], r["new"],
+                 "yes" if r["complete"] else "NO", r["delisted"], r["report_path"])
+        if not r["complete"]:
+            for why in r["incomplete_reasons"]:
+                log.warning("  not complete: %s", why)
+            if r["natural"] and not r["page_errors"]:
+                log.warning("  re-running resumes this cycle and skips pages already fetched; add --refresh to take "
+                            "a new snapshot")
+        # coverage advice only when the cycle actually ran to an end of results
+        if r["natural"] and r["site_total"] and r["seen"] < 0.95 * r["site_total"]:
+            if r["stopped"].startswith("repeating ids"):
+                log.warning("results stopped yielding new ids at %.0f%% of the site total: probably a pagination cap. "
+                            "Check with `probe --deep`; crawl narrower sources (--governorate, or `areas` + --url-file).",
+                            100 * r["seen"] / r["site_total"])
+            else:
+                log.warning("cycle ended but saw only %d of ~%d listings. Inventory shifts while crawling; start another "
+                            "with --refresh.", r["seen"], r["site_total"])
+        if not r["natural"] and r["stopped"].startswith("empty page"):
+            log.warning("results ended early. If `probe --deep` shows the site now caps pagination, shard with "
+                        "`areas` + `--url-file` (fallback path, no delisting).")
+        if not r["complete"] and "max-pages" not in r["stopped"]:
+            code = EXIT_INCOMPLETE
     print_quality(eng.db.stats())
     counts = refresh_flags(eng.db)
     log.info("flags: %s", ", ".join(f"{k}={v}" for k, v in counts.items()) or "none")
     return code
+
+
+def _overlap(ids: set[int], other: set[int]) -> float:
+    return len(ids & other) / len(ids) if ids else 0.0
+
+
+def type_coverage(rows: list[dict]) -> tuple[int, int, dict[str, int]]:
+    """-> (classified, total, unclassified "slug (label)" -> rows) over rows de-duplicated by id."""
+    unique = list({r["id"]: r for r in rows}.values())
+    return sum(r["property_type"] is not None for r in unique), len(unique), unknown_types(unique)
 
 
 async def deep_check(eng: Engine, source: str, pr1: PageParse) -> None:
@@ -2824,24 +2610,53 @@ async def deep_check(eng: Engine, source: str, pr1: PageParse) -> None:
         print("cannot run: page 1 gave no card count or no total")
         return
     last = math.ceil(total / per)
-    pages = sorted({p for p in (2, max(2, last // 4), last // 2, last - 1, last, last + 1) if 2 <= p <= last + 1})
-    first_ids = {c.id for c in pr1.cards}
-    empty_mid, reached_last = [], None
-    for p in pages:
-        r = await eng.fetch(page_url(source, p))
-        pr = parse_listing_page(r.text, page_url(source, p)) if r.status == 200 else PageResult([], None)
-        overlap = len({c.id for c in pr.cards} & first_ids)
-        print(f"page {p}/{last}: HTTP {r.status}  cards={len(pr.cards)}  overlap_with_page1={overlap}")
-        if p < last and not pr.cards:
-            empty_mid.append(p)
-        if p == last:
-            reached_last = bool(pr.cards) and overlap == 0
-    if empty_mid:
-        print(f"VERDICT: pages {empty_mid} are empty before the expected last page -> pagination looks CAPPED.")
-    elif reached_last:
-        print(f"VERDICT: last expected page ({last}) returned fresh listings -> pagination looks uncapped.")
+    pages: dict[int, set[int]] = {1: {c.id for c in pr1.cards}}
+    type_rows = list(pr1.rows)
+
+    async def look(p: int) -> set[int]:
+        if p not in pages:
+            url = page_url(source, p)
+            r = await eng.fetch(url)
+            pp = parse_page(r.text, url) if r.status == 200 else None
+            pages[p] = {c.id for c in pp.cards} if pp else set()
+            if pp and p in (2, 3, last):
+                type_rows.extend(pp.rows)
+        return pages[p]
+
+    wanted = sorted({p for p in (2, 3, last // 2, last - 1, last, last + 1, last + max(10, last // 10)) if p >= 2})
+    repeated: list[int] = []
+    for p in wanted:
+        earlier = set().union(*(ids for q, ids in pages.items() if q < p))
+        ids = await look(p)
+        new = len(ids - earlier)
+        print(f"page {p} (expected last {last}): cards={len(ids)}  not in earlier samples={new}")
+        if ids and p > 3 and _overlap(ids, earlier) >= 0.8:
+            repeated.append(p)
+
+    known, n, unknown = type_coverage(type_rows)
+    print(f"\n=== TYPE COVERAGE (pages 1, 2, 3, {last})\n{known} of {n} listings classified ({100 * known / max(n, 1):.1f}%, "
+          f"target 95%)")
+    print("unclassified:", unknown or "none")
+
+    print("\n=== VERDICT")
+    if any(not pages[p] for p in wanted if p < last):
+        print("empty pages before the expected last page: pagination looks CAPPED.")
+    elif not repeated:
+        print("no sampled page only repeats earlier ones: no cap visible in this sample.")
     else:
-        print("VERDICT: inconclusive; check the numbers above.")
+        tail = pages[repeated[-1]]
+        low, high = 3, repeated[0]            # first page that mostly shows what the deepest repeating page shows
+        if _overlap(pages[3], tail) < 0.8:
+            while high - low > 1:
+                mid = (low + high) // 2
+                if _overlap(await look(mid), tail) >= 0.8:
+                    high = mid
+                else:
+                    low = mid
+        print(f"pages {repeated} only repeat listings from earlier samples. Repetition seems to start near page {high}: "
+              f"a crawl of this source may reach only about {high * per} of ~{total} listings.\n"
+              "This is a sample, and a shifting sort order can blur it. If it holds, crawl narrower sources "
+              "(--governorate, or `areas` + --url-file) and run `probe --deep` on each.")
 
 
 def rebuild_from_stored(r) -> dict | None:
@@ -2892,31 +2707,13 @@ async def cmd_probe(args, eng: Engine) -> int:
             for f in ("price_amount", "area_sqm", "location", "title")))
     print(f"payload vs card disagreements on page 1: {len(pp.disagreements)}  {pp.disagreements[:6]}")
     if pp.rows:
-        fields = ["property_type", "price_monthly", "area_sqm", "beds", "baths", "floor", "finish_type", "advertiser_id",
-                  "advertiser_name", "photo_count", "updated_at", "governorate", "district", "area_name", "posted_date",
-                  "furnished", "lat"]
-        print("field coverage on page 1:", {f: sum(x.get(f) is not None for x in pp.rows) for f in fields},
-              f"of {len(pp.rows)}")
-        failed = Counter(name for row in pp.rows for name, ok in spec_checks(row) if not ok)
-        print("row checks:", "all passed" if not failed else
-              ", ".join(f"{k}: {v} row(s) failed" for k, v in failed.items()))
-        raw = {x["id"]: x for x in pp.payload.listings if "id" in x} if pp.payload else {}
-        print("\n=== LOCATION SPLIT (check this before a long crawl)")
-        seen_paths: set = set()
-        shown = 0
-        for row in pp.rows:
-            loc = (raw.get(row["id"]) or {}).get("location")
-            path = loc.get("title_full_path") if isinstance(loc, dict) else None
-            key = path or row.get("location")
-            if key in seen_paths or shown >= 8:
-                continue
-            seen_paths.add(key)
-            shown += 1
-            print(f"  {row['id']}  path={path!r}\n      governorate={row['governorate']!r}  "
-                  f"district={row['district']!r}  area={row['area_name']!r}  compound={row['in_compound']}")
-        print("\n=== SAMPLE ROW")
-        print(json.dumps({k: v for k, v in pp.rows[0].items() if k not in ("card_html", "raw_json", "card_text")},
-                         ensure_ascii=False, indent=2, default=str))
+        fields = ("property_type", "price_monthly", "area_sqm", "beds", "governorate", "district", "area_name")
+        print(f"filled, of {len(pp.rows)} rows:", "  ".join(f"{f}={sum(x[f] is not None for x in pp.rows)}" for f in fields))
+        print("unclassified types:", unknown_types(pp.rows) or "none")
+        print("\n=== SAMPLE ROWS (check the location split before a long crawl)")
+        for row in pp.rows[:5]:
+            print(f"  {row['id']}  {row['property_type']}  {row['price_monthly']} EGP/month  {row['area_sqm']} m2\n"
+                  f"      {row['governorate']!r} / {row['district']!r} / {row['area_name']!r}")
     if args.deep and pp.cards:
         await deep_check(eng, source, pp)
     return EXIT_OK if pp.cards and not problems else EXIT_STRUCTURE
@@ -2950,51 +2747,44 @@ async def cmd_areas(args, eng: Engine) -> int:
 
 
 def cmd_reparse(args, db: DB) -> int:
-    """Rebuild parsed columns offline. `pages` re-reads the stored results pages; `listings` rebuilds each remaining
-    row from its stored raw_json + card_html. Crawl-state and deprecated columns are never touched. Rows that v4
-    enriched from detail pages are only filled where empty."""
+    """Rebuild parsed columns offline. `pages` re-reads the stored results pages; the other choices rebuild each
+    remaining row from its stored raw_json + card_html. Crawl-state columns are never touched."""
     what = args.what
-    n = 0
+    keep = db.v4_detail_ids()
     done: set[int] = set()
     pages = db.conn.execute("SELECT source, page FROM raw_pages ORDER BY source, page").fetchall()
-    legacy_sql = "(payload_kind='detail' OR raw_aux_json IS NOT NULL)"
     if what in ("pages", "all"):
-        agree = {"pages": 0, "payload": 0, "card_fallback": 0, "disagreements": 0}
         for ref in pages:
             if LISTING_HREF_RE.search(urlparse(ref["source"]).path):
-                continue                                        # a detail page stored by v4
+                continue                                            # a detail page stored by v4
             blob = db.conn.execute("SELECT html FROM raw_pages WHERE source=? AND page=?",
                                    (ref["source"], ref["page"])).fetchone()["html"]
-            pp = parse_page(gzip.decompress(blob).decode("utf-8"), page_url(ref["source"], ref["page"]))
-            agree["pages"] += 1
-            agree["disagreements"] += len(pp.disagreements)
-            agree["payload" if pp.parse_source == "payload" else "card_fallback"] += 1
-            for row in pp.rows:
-                ex = db.conn.execute(f"SELECT source, {legacy_sql} legacy FROM listings WHERE id=?", (row["id"],)).fetchone()
+            for row in parse_page(gzip.decompress(blob).decode("utf-8"), page_url(ref["source"], ref["page"])).rows:
+                current = db.conn.execute("SELECT source FROM listings WHERE id=?", (row["id"],)).fetchone()
                 # only the page of the row's latest source: another source's stored page may be older than the row
-                if ex is None or ex["source"] != ref["source"]:
+                if current is None or current["source"] != ref["source"] or row["id"] in keep:
                     continue
-                db.update_parse_cols(row, fill_only=bool(ex["legacy"]))
+                db.update_parse_cols(row)
                 db.conn.execute("UPDATE listings SET card_html=COALESCE(?,card_html), raw_json=COALESCE(?,raw_json) "
-                                "WHERE id=? AND NOT " + legacy_sql, (row.get("card_html"), row.get("raw_json"), row["id"]))
-                n += 1
+                                "WHERE id=?", (row.get("card_html"), row.get("raw_json"), row["id"]))
                 done.add(row["id"])
-        log.info("re-parsed %d listing(s) from %d stored page(s): %s", n, agree["pages"], agree)
+        log.info("re-parsed %d listing(s) from %d stored page(s)", len(done), len(pages))
     if what != "pages" or not pages:
         if what == "pages":
             log.warning("no raw pages stored (crawl with --save-raw); falling back to per-listing data")
         m = 0
         for lid in [r[0] for r in db.conn.execute("SELECT id FROM listings")]:
-            if lid in done:
+            if lid in done or lid in keep:
                 continue
-            r = db.conn.execute(f"SELECT id, url, card_html, raw_json, {legacy_sql} legacy FROM listings WHERE id=?",
-                                (lid,)).fetchone()
-            row = rebuild_from_stored(r)
+            row = rebuild_from_stored(db.conn.execute(
+                "SELECT id, url, card_html, raw_json FROM listings WHERE id=?", (lid,)).fetchone())
             if row is None:
                 continue
-            db.update_parse_cols(row, fill_only=bool(r["legacy"]))
+            db.update_parse_cols(row)
             m += 1
         log.info("re-parsed %d listing(s) from stored raw_json + card_html", m)
+    if keep:
+        log.warning("%d row(s) with v4 detail-page data were left untouched", len(keep))
     db.commit()
     counts = refresh_flags(db)
     print_quality(db.stats())
@@ -3020,14 +2810,14 @@ def cmd_validate(args, db: DB) -> int:
         print("  " + f"{t:20s}" + "  ".join(f"{d[h]:>14}" for h in hdr[1:]))
     print("\ncoverage by governorate (% non-null; coords exclude shared points):")
     gcov = coverage_by_governorate(rows)
-    print(f"  {'governorate':24s}{'n':>9s}{'price':>9s}{'area':>9s}{'type':>9s}{'coords':>9s}")
+    print(f"  {'governorate':24s}{'n':>9s}{'price':>9s}{'area':>9s}{'type':>9s}")
     for name, d in gcov.items():
-        print(f"  {name:24s}{d['n']:>9}{d['price']:>9}{d['area']:>9}{d['type']:>9}{d['coords']:>9}")
-    unknown = Counter(r["property_type_raw"] for r in rows if r["property_type"] is None and r.get("property_type_raw"))
+        print(f"  {name:24s}{d['n']:>9}{d['price']:>9}{d['area']:>9}{d['type']:>9}")
+    unknown = unknown_types(rows)
     if unknown:
-        print("\nunknown property slugs (add them to RESIDENTIAL_TYPES / NON_RESIDENTIAL_TYPES if legitimate):")
-        for s, c in unknown.most_common():
-            print(f"  {s!r}: {c}")
+        print("\nunclassified property slugs, with the site's label (add real types to _TYPE_ALIASES, then `reparse`):")
+        for s, c in unknown.items():
+            print(f"  {s}: {c}")
     dis = db.conn.execute("SELECT field, COUNT(*) c FROM disagreements WHERE run_id=(SELECT MAX(run_id) FROM disagreements) GROUP BY field").fetchall()
     if dis:
         print("\npayload vs card disagreements (latest run with any): " + ", ".join(f"{d['field']}={d['c']}" for d in dis))
@@ -3115,30 +2905,28 @@ def cmd_export(args, db: DB) -> int:
 
 
 def cmd_status(args, db: DB) -> int:
-    print(json.dumps(db.stats(), indent=2))
-    for r in db.conn.execute("SELECT source, COUNT(*) c, MAX(fetched_at) last FROM pages GROUP BY source"):
-        print(f"source: {r['source']}\n  pages in current cycle: {r['c']}  last fetch: {r['last']}  site total: {db.meta_get('total:' + r['source'])}")
+    s = db.stats()
+    print(f"listings: {s['listings']}  active: {s['active']}  delisted: {s['delisted']}  price changes: {s['price_changes']}")
+    for r in db.conn.execute("SELECT source, SUM(status='ok') ok, SUM(status='error') err, MAX(fetched_at) last "
+                             "FROM pages GROUP BY source"):
+        total, per = (int(db.meta_get(f"{k}:{r['source']}") or 0) for k in ("total", "per_page"))
+        print(f"{r['source']}\n  current cycle: {r['ok']} pages ok of ~{math.ceil(total / per) if total and per else '?'}, "
+              f"{r['err']} errors, last fetch {r['last']}")
     print("recent runs:")
-    for r in db.conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 6"):
-        print(f"  #{r['id']} {r['kind']:7s} {r['status']:11s} complete={r['complete']} seen={r['seen']} started={r['started_at']} "
-              f"new={r['new_listings']} stopped={r['stopped_reason']}")
+    for r in db.conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 5"):
+        print(f"  #{r['id']} {r['status']:11s} complete={r['complete']} seen={r['seen']} new={r['new_listings']} "
+              f"started={r['started_at']} stopped={r['stopped_reason']}")
     last = db.conn.execute("SELECT * FROM runs WHERE kind='crawl' ORDER BY id DESC LIMIT 1").fetchone()
-    if last:
+    if last and not last["complete"]:
         info = json.loads(last["stats_json"]) if last["stats_json"] else {}
-        print(f"\nlatest crawl: run #{last['id']}  {last['source']}")
-        if last["complete"]:
-            print("  complete: yes")
-            for why in info.get("incomplete_reasons", []):
-                print(f"  note: {why}")
-        else:
-            print(f"  complete: NO  (status: {last['status']}, stopped: {last['stopped_reason']})")
-            for why in info.get("incomplete_reasons") or ["not finalised (still running, or interrupted)"]:
-                print(f"  - {why}")
+        print(f"\nrun #{last['id']} is not complete (stopped: {last['stopped_reason']}):")
+        for why in info.get("incomplete_reasons") or ["not finalised (still running, or interrupted)"]:
+            print(f"  - {why}")
     counts = db.governorate_counts()
     if counts:
-        print(f"\nlistings per governorate:\n  {'governorate':24s}{'rows':>9s}{'active':>9s}")
+        print(f"\n{'governorate':24s}{'rows':>9s}{'active':>9s}")
         for name, n, active in counts:
-            print(f"  {name:24s}{n:>9}{active:>9}")
+            print(f"{name:24s}{n:>9}{active:>9}")
     return EXIT_OK
 
 
@@ -3158,7 +2946,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--max-retries", type=int, default=5)
     common.add_argument("--backoff-base", type=float, default=2.0, help="seconds, doubles per retry")
     common.add_argument("--block-limit", type=int, default=4, help="stop after N consecutive blocked responses")
-    common.add_argument("--fetcher", choices=sorted(FETCHERS), default="curl",
+    common.add_argument("--fetcher", choices=TRANSPORTS, default="curl",
                         help="network transport (default %(default)s); never switched automatically")
     common.add_argument("--impersonate", default="chrome", help="--fetcher curl: browser profile (default %(default)s)")
     common.add_argument("--challenge-wait", type=float, default=30.0,
@@ -3185,8 +2973,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="hard cap per source (default %(default)s; use 3 for a smoke test)")
     sp.add_argument("--refresh", action="store_true",
                     help="discard an UNFINISHED cycle and start a new snapshot (a finished cycle always starts fresh anyway)")
-    sp.add_argument("--passes", type=int, default=2,
-                    help="full cycles back to back (default 2: a ranked, shifting sort order can skip listings in one pass)")
+    sp.add_argument("--stop-after-repeat", type=int, default=DEFAULT_STOP_AFTER_REPEAT, metavar="N",
+                    help="end a cycle after N consecutive pages with no unseen listing id (default %(default)s; 0 = off)")
     sp.add_argument("--delist-after", type=int, default=2,
                     help="mark a listing inactive after N consecutive COMPLETE cycles that missed it (default 2)")
     sp.add_argument("--save-raw", action=argparse.BooleanOptionalAction, default=True,
@@ -3252,8 +3040,9 @@ def main(argv: list[str] | None = None) -> int:
         log.error("--rps must be greater than 0")
         return EXIT_ERROR
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-    db = DB(args.db)
+    db = None
     try:
+        db = DB(args.db)
         sync = {"export": cmd_export, "status": cmd_status, "reparse": cmd_reparse, "validate": cmd_validate, "diff": cmd_diff}
         if args.cmd in sync:
             return sync[args.cmd](args, db)
@@ -3285,7 +3074,8 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("interrupted; progress is saved, re-run the same command to resume")
         return 130
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":
