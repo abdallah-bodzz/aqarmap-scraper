@@ -14,11 +14,127 @@ Version to schema mapping:
 | v3.0.0 | 3.0.0 | 3 |
 | v3.1.0 | 3.1.0 | 4 (operational only) |
 | v4.0.0 | 4.0.0 | 4 (full detail-page schema) |
+| v5.0.0 | 5.0.0 | 5 (migrates v4 and older) |
+| v6.0.0 | 6.0.0 | 5 (migrates v4 and older) |
+| v7.0.0 | 7.0.0 | 5 (no migration code) |
 
 v3.1.0 and v4.0.0 both target schema 4 but with different migrations. Read the v4.0.0
 notes before upgrading a v3.0.0 database.
 
 ## [Unreleased]
+
+## [7.0.0] - 2026-12-06
+
+Deterministic pagination end, wider property-type coverage, and a smaller fetch layer. The
+site serves pages past its own total, so a cycle now ends when pages stop adding new
+listings, and every `stopped_reason` says how much of the site was covered.
+
+### Added
+
+- **`crawl --stop-after-repeat N`** (default 5, 0 = off). N pages in a row with no id
+  unseen in this cycle end it. Such a cycle is complete only if coverage thresholds pass.
+- **`probe --deep` type coverage** over pages 1, 2, 3 and the expected last page, with the
+  union of unclassified slugs and a 95% target.
+- **`probe --deep` repetition report.** Flags deep pages that only repeat earlier samples
+  and estimates where the repetition starts.
+- **Property types** `seperate-villa` (the site's spelling) to `villa`, `duplex-garden` to
+  `duplex`, plus non-residential `kindergarten` and `corporate-branch`.
+- **Site label fallback.** An unmapped slug is classified by the site's English type label
+  when that label is a known type. Run `reparse` once to backfill.
+- **Offline tests** that drive the command line against a fake site.
+
+### Changed
+
+- `--stop-after-repeat` defaults to 5. `--rps` stays at 0.5 and `--fetcher` at `curl`.
+  The default database stays `aqarmap_egypt_rent.db`.
+- The safety limit past the expected last page dropped from +50% to +10%.
+- `stopped_reason` is one line with the trigger, expected pages and share of the site
+  total. `status` prints it as stored.
+- The three transport classes are one `Fetcher` with a `transport` field. The command
+  line is unchanged.
+- A missing export package exits 4.
+
+### Fixed
+
+- **Pagination never terminated** on pages that kept returning already-seen listings.
+- **Type coverage gap.** Live slugs without a mapping left `property_type` empty.
+- **`stopped_reason` had no context**, so a 0.1% smoke run and a near-complete run read
+  alike.
+- The jitter that could undercut `Crawl-delay` was fixed in 6.0.0 and stays fixed.
+
+### Removed
+
+- **`crawl --passes`.** Run `crawl` twice; add `--refresh` if the first did not complete.
+- Per-v4 `detail_*` columns and the v2 to v4 migrations. Existing data in those columns is
+  preserved but no longer written or exported.
+- The three separate fetcher classes.
+- The v4 detail-page tests and fixture, which tested code that no longer exists.
+
+### Notes
+
+- `SCHEMA_VERSION` stays 5.
+- A database on schema 4 or older is refused. Open it once with v5 or v6 (`status`) to
+  migrate it, or start fresh. v4 itself cannot do this.
+- Detail pages are not requested.
+- Posted date, furnished, coordinates and amenity codes are rarely on results pages and are
+  no longer flagged as defects.
+- **Open:** national pagination appears capped (see README, Known limits).
+
+## [6.0.0] - 2026-12-05
+
+Transport fix. The site refused v5's client with HTTP 403 on every request, including
+`robots.txt`. `probe --diagnose` showed `httpx` 403, headless Chromium 403 and `curl_cffi`
+with browser impersonation 200, which points to a client-fingerprint filter.
+
+### Added
+
+- `--fetcher {curl,playwright,httpx}`, default `curl`. Nothing switches automatically.
+- `--impersonate` (default `chrome`) and `--challenge-wait` (default 30 s).
+- `probe --diagnose`: one `robots.txt` request per transport, headers and a verdict.
+- Challenge classification (AWS WAF, Cloudflare, interstitial text). A CAPTCHA stops the
+  run at once. Blocked and broken pages are saved to the samples directory.
+- `probe` page-shape report in place of the sort-control hints.
+- Property slug `rwf` maps to `roof`.
+
+### Changed
+
+- `robots.txt` fails closed. Every request and redirect is checked. Only
+  `https://aqarmap.com.eg` is requested.
+- `--user-agent` is unset by default; each transport keeps its own.
+- `curl_cffi` replaces `httpx` as the required transport package.
+
+### Fixed
+
+- **Politeness bug in 5.0.0:** jitter could undercut `Crawl-delay` by up to 15%.
+
+### Removed
+
+- The run report's payload survey, the sort-control hints and the v4 database-name warning.
+
+## [5.0.0] - 2026-12-05
+
+Egypt-wide baseline, rebuilt around results pages.
+
+### Added
+
+- `--governorate`, and a `governorate` column (schema 5, migrates automatically).
+- Coverage by governorate in `validate` and `status`.
+
+### Changed
+
+- The default source is every for-rent listing in Egypt; the default database is
+  `aqarmap_egypt_rent.db`.
+- The coordinate check covers Egypt instead of an Alexandria box.
+
+### Removed
+
+- The `details` command and detail-page crawling.
+
+### Known issues (fixed in 6.0.0)
+
+- The live site answers its `httpx` client with HTTP 403 on every request.
+- When `robots.txt` cannot be read it warns and carries on.
+- Jitter can undercut `Crawl-delay` by up to 15%.
 
 ## [4.0.0] - 2026-11-25
 
