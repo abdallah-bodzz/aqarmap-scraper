@@ -1,12 +1,6 @@
-# Runbook
+# Runbook (v7)
 
-Every command is `python aqarmap_scraper.py <command> [flags]`. Examples below use `$DB` for the database path.
-
-```bash
-DB=data/aqarmap.db
-DETAIL=https://aqarmap.com.eg/en/listing/7416775-for-rent-alexandria-el-mandara-alex-el-mandara-bahri-sidi-kamal-st/
-RESULTS=https://aqarmap.com.eg/en/for-rent/property-type/alexandria/
-```
+Every command is `python aqarmap_scraper.py <command> [flags]`. Examples use `data/aqarmap.db`, which git ignores. They work as written in PowerShell and bash.
 
 ## Contents
 
@@ -14,24 +8,24 @@ RESULTS=https://aqarmap.com.eg/en/for-rent/property-type/alexandria/
 - [Flags shared by every command](#flags-shared-by-every-command)
 - [probe](#probe)
 - [crawl](#crawl)
-- [details](#details)
 - [reparse](#reparse)
 - [validate](#validate)
 - [export](#export)
 - [diff](#diff)
 - [status](#status)
 - [areas](#areas)
+- [Transport troubleshooting](#transport-troubleshooting)
 - [What overwrites or deletes data](#what-overwrites-or-deletes-data)
-- [Migrating a v3 database to v4](#migrating-a-v3-database-to-v4)
-- [Settings for the first live run](#settings-for-the-first-live-run)
+- [Migrating a v4 database to v7](#migrating-a-v4-database-to-v7)
+- [Release checks](#release-checks)
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | OK |
-| 1 | Error |
-| 2 | robots.txt forbids the URLs |
+| 0 | OK. Includes a crawl stopped on purpose by `--max-pages` |
+| 1 | Error, including a database with the wrong schema version |
+| 2 | robots.txt forbids the URLs or cannot be read. Also what argparse returns for an unknown flag such as the removed `--passes` |
 | 3 | Blocked by the site |
 | 4 | Missing dependency |
 | 5 | Page structure changed (schema canary failed) |
@@ -41,248 +35,198 @@ RESULTS=https://aqarmap.com.eg/en/for-rent/property-type/alexandria/
 
 ## Flags shared by every command
 
-No flag is required. All have defaults.
+No flag is required.
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--db` | `aqarmap_alexandria_rent.db` | SQLite file. Use `data/aqarmap.db` so it stays out of git. |
-| `--url` | Alexandria for-rent results URL | Repeatable. A results URL or a single listing URL. |
-| `--url-file` | none | One URL per line. Runs from a file never delist. |
-| `--param KEY=VALUE` | none | Extra query parameter on every results URL. |
-| `--rps` | 1.0 | Requests per second, global. |
-| `--concurrency` | 3 | Parallel workers, used by `details`. |
-| `--timeout` | 30.0 | Seconds. |
+| `--db` | `aqarmap_egypt_rent.db` | SQLite file |
+| `--url` | `https://aqarmap.com.eg/en/for-rent/property-type/` | Results URL, repeatable. Only `https://aqarmap.com.eg` is requested |
+| `--governorate NAME` | none | Narrows each results URL to a region, repeatable: `cairo`, `alexandria`, `north-coast`, `red-sea` |
+| `--url-file` | none | One results URL per line. Such runs never delist |
+| `--param KEY=VALUE` | none | Extra query parameter on every results URL |
+| `--rps` | 0.5 | Requests per second. robots.txt `Crawl-delay` is a floor under it |
+| `--timeout` | 30 | Seconds |
 | `--max-retries` | 5 | |
-| `--backoff-base` | 2.0 | Seconds, doubles per retry. |
-| `--block-limit` | 4 | Stop after this many blocked responses in a row. |
-| `--proxy` | none | Plain HTTP(S) proxy. No rotation. |
-| `--fetcher` | `httpx` | `playwright` is also accepted. |
-| `--samples-dir` | `samples` | Saved HTML goes here. |
-| `--runs-dir` | `runs` | Run reports, `runs/<id>.json`. |
+| `--backoff-base` | 2.0 | Seconds, doubles per retry |
+| `--block-limit` | 4 | Stop after this many blocked responses in a row |
+| `--fetcher` | `curl` | `curl`, `playwright` or `httpx`. Never switched automatically |
+| `--impersonate` | `chrome` | `curl` only. Any profile name your installed `curl_cffi` accepts, for example `chrome`, `safari`, `firefox`, `edge`. `chrome` is the one tested |
+| `--challenge-wait` | 30 | `playwright` only. Seconds a JavaScript challenge gets to clear |
+| `--user-agent` | the transport's own | Overriding it with `curl` can contradict the impersonated fingerprint |
+| `--proxy` | none | Plain HTTP(S) proxy for your own network setup. No rotation |
+| `--samples-dir` | `samples` | Saved HTML |
+| `--runs-dir` | `runs` | Run reports, `runs/<id>.json` |
 | `--log-file` | `aqarmap_scraper.log` | |
-| `-v` | off | Verbose logging. |
+| `--log-json` | off | JSON lines |
+| `-v` | off | Verbose |
 
-robots.txt is fetched and enforced. There is no override flag.
+robots.txt is fetched, enforced and fails closed. A 404 means no rules. There is no override flag.
 
 ## probe
 
-Fetches a page, runs the schema canary and prints what it parsed. Nothing is written to the database.
-
-Detail page:
+Fetches page 1, saves it to `samples/page1.html`, prints the page shape, runs the schema canary and shows sample rows. Writes nothing to the database.
 
 ```bash
-python aqarmap_scraper.py probe --db $DB --url $DETAIL
+python aqarmap_scraper.py probe
+python aqarmap_scraper.py probe --deep --governorate alexandria
+python aqarmap_scraper.py probe --diagnose
 ```
 
-- Required: none. `--url` is the listing URL.
-- Exit code: 0.
-- Success: `records: 1   parse_source: payload`, `SCHEMA CANARY: OK`, every spec check shows `PASS`. HTML saved to `samples/detail.html`.
-- On failure: exit 5 and `samples/detail.html` holds the page. Open it and check that `"listing":{` and `#listing-details-schema` are still there. Exit 3 means the site blocked the request. Wait, then retry with a lower `--rps`.
-
-Results page:
-
-```bash
-python aqarmap_scraper.py probe --db $DB --url $RESULTS
-```
-
-- Optional: `--no-detail` skips the extra detail fetch. `--listing-url` picks the detail page to test. `--deep` fetches deep pages to test for a pagination cap.
-- Exit code: 0.
-- Success: `SCHEMA CANARY: OK`, `payload ids == card ids: True`. HTML saved to `samples/page1.html`.
-- On failure: exit 5 and the problems are printed under `SCHEMA CANARY: FAILED`. The page is in `samples/`.
+- Success: `SCHEMA CANARY: OK`.
+- `--deep` fetches pages 2, 3, around the middle, around the expected last page and past it. It prints:
+  - for each page, how many ids were not in earlier samples;
+  - `TYPE COVERAGE` over pages 1, 2, 3 and the expected last page, with the union of unclassified slugs. The target is 95%;
+  - a `VERDICT`: no cap visible, or a cap (empty pages early, or pages that only repeat earlier ones, with an estimate of where repetition starts).
+- A deep page that adds nothing new matters. It means a crawl of that source cannot reach the whole site total. Shard with `--governorate` and probe each one.
+- `--diagnose` requests robots.txt and the results page once per transport, prints status and headers, and gives a verdict. See [Transport troubleshooting](#transport-troubleshooting).
+- Failure: exit 5 with the problems under `SCHEMA CANARY: FAILED`. Exit 3 if blocked.
 
 ## crawl
 
-Walks result pages and writes one row per listing. Also accepts a single listing URL.
-
-Results URL:
+Walks result pages and writes one row per listing.
 
 ```bash
-python aqarmap_scraper.py crawl --db $DB --url $RESULTS --rps 0.5 --max-pages 3 --passes 1
+python aqarmap_scraper.py crawl --db data/aqarmap.db --max-pages 3
+python aqarmap_scraper.py crawl --db data/aqarmap.db --governorate alexandria
 ```
 
-- Optional: `--max-pages` (default 1000), `--passes` (default 2), `--refresh`, `--delist-after` (default 2), `--save-raw` / `--no-save-raw` (default on).
-- Exit code: 0 when the cycle completes, and also when it stops at `--max-pages`. 7 when it ends incomplete for any other reason, for example an HTTP error mid-crawl.
-- Success: `source done: ... cycle complete: yes` and a `flags:` line. With `--max-pages` you will see `stopped: reached --max-pages` and `cycle complete: NO`, which is correct for a smoke test.
-- On failure: exit 5 means the page structure changed and nothing was written. Exit 3 means blocked. Progress is saved. Re-run and it resumes.
+| Flag | Default | Notes |
+|---|---|---|
+| `--max-pages` | 10000 | Hard cap per source |
+| `--stop-after-repeat N` | 5 | End the cycle after N pages in a row with no id unseen in this cycle. 0 turns it off |
+| `--refresh` | off | Discard an unfinished or incomplete cycle and start a new snapshot |
+| `--delist-after` | 2 | Mark a listing inactive after N complete cycles that missed it |
+| `--save-raw` / `--no-save-raw` | on | Store pages gzipped so `reparse` works offline |
 
-Single listing URL, new listing:
+**Removed in v7: `--passes`.** Run `crawl` twice. If the first run did not complete, add `--refresh` to the second so it starts over instead of resuming.
 
-```bash
-python aqarmap_scraper.py crawl --db $DB --url $DETAIL
+**How a cycle ends.** `stopped_reason` is one line, a trigger plus context:
+
+```text
+reached --max-pages 3 (of ~2840 expected pages; 69 of ~65300 site total, 0.1%)
 ```
 
-- Exit code: 0.
-- Success: `listing-detail run #N` then `stopped: single listing page | new: 1`.
-- On failure: exit 5 if the page has no decodable listing object. The page is saved to `samples/canary_failed_detail.html`. Nothing is written.
+| Trigger | Meaning |
+|---|---|
+| `reached --max-pages N` | Your cap. Exit 0, cycle not complete |
+| `repeating ids on pages X-Y` | The site is serving only listings already seen |
+| `safety limit N pages past the expected last page` | 10% past the expected last page (at least 10 pages) |
+| `empty page N` / `HTTP 404 at page N, end of results` | End of results |
+| `HTTP X on page 1, check the URL / --governorate` | The source URL is wrong or refused |
+| `3 consecutive page errors` | Network or site trouble |
 
-Single listing URL, listing already in the database:
+A cycle counts as complete only if it reached an end (empty page, repetition or safety limit), saw at least 97% of the site total and at least 90% of the previous complete cycle. Unless it ended on repetition, it must also have fetched every expected page. Only complete cycles can delist. If a cycle ends on repetition well below the total, the likely cause is a pagination cap: shard.
 
-```bash
-python aqarmap_scraper.py crawl --db $DB --url $DETAIL
-```
-
-- Exit code: 0.
-- Success: `new: 0`. The row count does not change. The row now has `payload_kind = detail`.
-- A 404 or 410 for the listing marks that one listing inactive.
-
-## details
-
-Opens listing pages for rows already in the database and fills the v4 columns plus the `detail_*` fallbacks. It uses the host of `--url` (or the default URL), so pass the same `--url` you crawled with.
-
-Show the numbers, no network:
-
-```bash
-python aqarmap_scraper.py details --db $DB --plan
-```
-
-- Exit code: 0.
-- Success: JSON with `missing_*` counts, for example `missing_amenities` and `missing_payment_plans`.
-
-Smoke test:
-
-```bash
-python aqarmap_scraper.py details --db $DB --url $RESULTS --limit 5 --rps 0.5
-```
-
-- Optional: `--limit N`, `--fields`, `--retry-errors`, `--redo`.
-- Exit code: 0.
-- Success: `details finished: {... 'enriched': N ...}`.
-- On failure: exit 5 if several detail pages in a row have no decodable listing object. Exit 3 if blocked. Re-run to resume.
-
-Fill only missing groups:
-
-```bash
-python aqarmap_scraper.py details --db $DB --url $RESULTS --limit 10 --fields jsonld,amenities,plans,translations
-```
-
-- `--fields` accepts `posted_date`, `furnished`, `coords`, `payment`, `jsonld`, `amenities`, `plans`, `translations`. It selects rows that are still missing at least one of them.
-
-Back-fill after an upgrade:
-
-```bash
-python aqarmap_scraper.py details --db $DB --url $RESULTS --redo --fields jsonld
-```
-
-- `--redo` is needed because rows fetched by an older version are already marked as done.
-- Success: `enriched` equals the number of listings processed.
+- Success: `cycle complete: yes`. A smoke test ends with `cycle complete: NO`, which is correct.
+- Failure: exit 7 ended incomplete, 5 structure changed, 3 blocked. Progress is committed per page. Run the same command to resume.
+- Duration: with a 5 s `Crawl-delay`, a pass of about 2,840 pages takes more than four hours.
 
 ## reparse
 
-Rebuilds every parsed column from stored data. No network.
-
 ```bash
-python aqarmap_scraper.py reparse --db $DB
+python aqarmap_scraper.py reparse --db data/aqarmap.db
 ```
 
-- Optional: `--what all|pages|listings|payload|cards|details` (default `all`).
-- Exit code: 0.
-- Success: `re-parsed N listing(s) ...` and a `flags:` line. Run it twice. The second run changes nothing.
-- `pages` reads `raw_pages`, which `crawl` fills when `--save-raw` is on. `listings`, `payload` and `cards` read `raw_json`, `card_html` and `raw_aux_json` from each row. `details` re-maps stored detail text.
-- On failure: `stored page ... no longer parses` is a warning for that page only. Check the parser change that caused it.
+- `--what all|pages|listings|payload|cards` (default `all`). No network.
+- Run it once after upgrading so older rows get the new property types.
 
 ## validate
 
-Data-quality flags and coverage by property type.
-
 ```bash
-python aqarmap_scraper.py validate --db $DB --out data/flagged.csv
+python aqarmap_scraper.py validate --db data/aqarmap.db --out data/flagged.csv
 ```
 
-- Optional: `--out` writes flagged listings to a CSV.
-- Exit code: 0.
-- Success: `N listings, M with at least one flag`, then a count per flag and a coverage table.
-- New in v4: `no_amenities`, `no_translations_ar`, `no_seller_score`, `no_payment_plans`, `no_date_posted`, `no_reference_number`. Rows from results pages will carry several of these until `details` has run.
+Prints flag counts and coverage by property type and governorate. `--out` writes flagged listings to CSV. Fields that results pages mostly do not carry (posted date, furnished, coordinates, amenities codes) are not flagged.
 
 ## export
 
-Writes files. Atomic: a temp file is written, then renamed.
-
 ```bash
-python aqarmap_scraper.py export --db $DB --format xlsx --out data/listings
+python aqarmap_scraper.py export --db data/aqarmap.db --format csv --out data/listings
 ```
 
-- Optional: `--format csv|xlsx|jsonl|parquet|all` (default `all`), `--out` (path without extension, default `aqarmap_alexandria_rent`), `--with-text`, `--active-only`.
-- Exit code: 0.
-- Success: `wrote data/listings.xlsx (N rows)`. Sheets: `Listings`, `Summary`, `Data dictionary`.
-- `xlsx` needs `openpyxl`. `parquet` needs `pyarrow`.
-- On failure: exit 6 means the file is open in Excel or the folder is not writable. Close the file and re-run.
+- `--format csv|xlsx|jsonl|parquet|all` (default `all`), `--out` path without extension (default `aqarmap_egypt_rent`), `--active-only`.
+- `xlsx` needs `openpyxl`, `parquet` needs `pyarrow`. A missing package exits 4.
+- Exit 6: the file is open in another program or the folder is not writable.
 
 ## diff
 
-New, delisted and price-changed listings between two crawl runs.
-
 ```bash
-python aqarmap_scraper.py diff --db $DB --from 1 --to 2 --out data/diff.csv
+python aqarmap_scraper.py diff --db data/aqarmap.db --from 1 --to 2 --out data/diff.csv
 ```
 
-- Optional: `--from`, `--to` (default: the last two complete crawls), `--out`.
-- Exit code: 0 on success. 1 if fewer than two complete crawl runs exist and you did not pass `--from` and `--to`.
-- Success: counts of new, delisted and price-changed listings.
-- Run ids come from `status`. A single-listing crawl counts as a run, so pass explicit ids if you mix them with results crawls.
+Defaults to the last two complete crawls. Run ids come from `status`.
 
 ## status
 
-Progress, runs and data quality.
-
 ```bash
-python aqarmap_scraper.py status --db $DB
+python aqarmap_scraper.py status --db data/aqarmap.db
 ```
 
-- Exit code: 0.
-- Success: a JSON block of counts (`listings`, `active`, `detail_ok`, `with_amenities` and others), then one line per source and a `recent runs:` list with run ids.
-- Any v3 database is migrated the first time a v4 command opens it. `status` triggers that too.
+Counts, recent runs, rows per governorate, and the full `stopped_reason` of the latest crawl if it was not complete.
 
 ## areas
 
-Lists district URLs for sharding. Fallback only. Pagination is not capped on the live site, and sharded runs never delist.
+Lists region and district URLs for sharding with `--url-file`. Prefer `--governorate`.
 
 ```bash
-python aqarmap_scraper.py areas --db $DB
+python aqarmap_scraper.py areas --db data/aqarmap.db
 ```
 
-- Exit code: 0 if it found URLs. 1 if it found none.
-- Success: one URL per line, then `N district URL(s)`.
-- It uses stored district URLs if the database has any. Otherwise it fetches page 1.
+## Transport troubleshooting
+
+On 2026-12-05 `httpx` and headless Chromium got HTTP 403 and `curl_cffi` got 200. That can change.
+
+1. `probe` fails with exit 3: run `python aqarmap_scraper.py probe --diagnose`.
+2. Read the verdict:
+
+| Verdict | Action |
+|---|---|
+| httpx refused, curl_cffi accepted | Keep the default. Done. If crawls still fail, wait and retry at a lower `--rps` |
+| Only Chromium accepted | `pip install playwright`, `playwright install chromium`, then use `--fetcher playwright` |
+| CAPTCHA demanded | Stop. This tool does not solve CAPTCHAs. Ask Aqarmap for access or a data feed |
+| Pages answer HTTP 202 `js-challenge` on every transport | The site is challenging the pages. Do not retry in a loop: wait hours, then re-run at `--rps 0.3`. If it persists, ask Aqarmap for a feed |
+| Nothing accepted | Stop. Ask Aqarmap for permission or a data feed |
+| httpx accepted | The block was temporary or tied to your earlier address |
+
+No stealth plugins, proxy rotation, CAPTCHA solving or logins. Those are out of scope on purpose.
 
 ## What overwrites or deletes data
 
 - Every `crawl` overwrites the parsed columns of the listings it sees.
-- A detail-enriched row keeps its detail values when a later results crawl sees it.
-- Starting a new crawl cycle deletes the `pages` and `raw_pages` rows for that source. Listings are kept.
-- `reparse` overwrites parsed columns from stored data. It never touches crawl-state columns.
-- `details --redo` fetches again and rewrites the `detail_*` columns.
+- A new crawl cycle deletes the previous `pages` and `raw_pages` rows of that source. Listings are kept.
+- `reparse` overwrites parsed columns from stored data.
 - `export` replaces the output file.
 - No command deletes listing rows.
 
-## Migrating a v3 database to v4
+## Migrating a v4 database to v7
 
-There is no migration command. The first v4 command that opens the file does it.
+v7 reads schema 5 only and carries no migration code. A v4 database is refused with exit 1.
 
-```bash
-python aqarmap_scraper.py status --db data/old.db
+Either start a fresh database, or migrate once with v6 and then use v7. From the repo root, in PowerShell or cmd (the `cmd /c` keeps PowerShell 5.1 from rewriting the file as UTF-16):
+
+```powershell
+$v6 = git log --format=%h -1 --grep "^feat(v6)"
+cmd /c "git show ${v6}:aqarmap_scraper.py > legacy\v6.py"
+python legacy\v6.py status --db data\old.db
+python aqarmap_scraper.py reparse --db data\old.db
 ```
 
-- Backup: `data/old.db.bak-v3-YYYYMMDD-HHMMSS`, a copy made before anything changes.
-- Log lines to expect:
-  1. `database backed up to ... before migrating v3 -> v4`
-  2. `migrated: added listings.<column>` for each new column
-  3. `migrated v3 -> v4: 37 new columns, back-filled N listing(s) from stored payloads`
-  4. A warning to run `reparse`
-- The migration adds columns and fills only the new ones from stored `raw_json`. Existing columns are not touched.
-- Follow-up. Run `reparse` once. It recomputes `lat`, `lng`, `daily_rate` and `price_monthly` on old rows, using `center_lat`, `center_lng` and the payment plans.
+v6 writes a backup (`<db>.bak-v4-<timestamp>`) before it changes anything. v4 `detail_*` columns and their data stay in the file; see [FIELDS.md](FIELDS.md#legacy-columns).
 
-```bash
-python aqarmap_scraper.py reparse --db data/old.db
-python aqarmap_scraper.py validate --db data/old.db
+## Release checks
+
+Run these against the live site before tagging a release.
+
+```powershell
+python aqarmap_scraper.py probe --deep
+python aqarmap_scraper.py probe --diagnose
+python aqarmap_scraper.py crawl    --db data\smoke.db --max-pages 3
+python aqarmap_scraper.py status   --db data\smoke.db
+python aqarmap_scraper.py reparse  --db data\smoke.db
+python aqarmap_scraper.py validate --db data\smoke.db
+python aqarmap_scraper.py export   --db data\smoke.db --format csv --out data\smoke
+python aqarmap_scraper.py export   --db data\smoke.db --format parquet --out data\smoke
+python -m pytest
 ```
 
-- A database from a newer version stops with `database schema vN is newer than this script`.
-
-## Settings for the first live run
-
-```bash
-python aqarmap_scraper.py crawl --db $DB --url $RESULTS --rps 0.5 --concurrency 1 --timeout 30 --max-pages 3 --passes 1
-```
-
-- `--rps 0.5`, `--concurrency 1`, `--timeout 30`, `--max-pages 3`, `--passes 1`.
-- I have not run any command against the live site yet. Start with `probe`.
+Delete `data\smoke.db` first so the smoke crawl starts fresh.

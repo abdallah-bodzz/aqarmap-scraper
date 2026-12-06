@@ -1,38 +1,81 @@
 #!/usr/bin/env python3
 """
-aqarmap_scraper.py - resumable, polite scraper for Aqarmap listing pages (v4).
+aqarmap_scraper.py - resumable, polite scraper for Aqarmap results pages, Egypt-wide (v7).
+
+Changes in v7 (from v6)
+    * Pagination end: the site keeps serving pages past its own total, so a cycle now also ends after
+      `--stop-after-repeat N` (default 5, 0 = off) consecutive pages that hold no id unseen in this cycle. Such a
+      cycle counts as complete if the coverage thresholds pass. This replaces the "same ids as page 1" check.
+      The safety limit past the expected last page dropped from +50% to +10%.
+    * Property types: a slug that is not in the map is now classified by the site's own English type label
+      (previewDetails.propertyTypeTitle) when that label is a known type. Run `reparse` once to backfill.
+    * Fields the results pages mostly do not carry (posted date, furnished, coordinates, amenities, ...) are no
+      longer flagged as defects. Detail pages are still never requested.
+    * Removed: the v2-v4 schema migrations and v4 detail-page columns. Schema is still 5; open an older database
+      once with v6 to migrate it. `reparse` leaves rows holding v4 detail-page data untouched.
+    * Listing columns are defined once, in four groups. Run report, `status`, `probe` and quality output trimmed.
+    * `--passes` is removed. To make two passes, run `crawl` twice (add --refresh if the first did not complete).
+    * `stopped_reason` carries context: the trigger, expected pages and how much of the site total was seen.
+    * `probe --deep` prints type coverage over pages 1, 2, 3 and the expected last page, and reports pages that
+      only repeat earlier ones (a pagination cap), including roughly where the repetition starts.
+    * Types added: seperate-villa (the site's spelling) -> villa, duplex-garden -> duplex, kindergarten,
+      corporate-branch.
+    * The three fetcher classes are one `Fetcher` with a transport field. `--fetcher` is unchanged.
+    * A missing export package now exits 4.
+
+Changes in v6 (from v5)
+    * Default transport is curl_cffi with browser TLS impersonation: on 2026-12-05 httpx and headless Chromium got
+      HTTP 403, curl_cffi got 200. `--fetcher playwright|httpx` stay explicit; nothing switches by itself.
+    * `probe --diagnose`, challenge classification, fail-closed robots.txt checked on every request, pacing that
+      never undercuts Crawl-delay.
 
 Commands
-    probe     fetch page 1 + one detail page, save raw HTML to ./samples/, run the schema canary,
-              show payload/card/ld+json agreement, sort-control hints, optional pagination depth test.
-              Given a single listing URL (`--url .../listing/<id>-...`) it probes that detail page instead.
-    crawl     phase 1: walk the paginated result pages. One row per listing, payload first, card as cross-check.
-              Given single listing URLs it fetches each one: new listings are inserted from the detail page, known
-              ones are enriched in place (same row, same column semantics).
-    details   phase 4 (optional): open listing pages and enrich the rows already in the DB: the detail payload,
-              JSON-LD and breadcrumbs fill the v4 columns, DOM labels fill the detail_* fallbacks.
-              `--plan` shows the numbers; `--redo --fields jsonld` back-fills rows fetched by an older version.
-    validate  data-quality flags and coverage by property type.
-    reparse   rebuild every parsed column offline from stored raw pages / raw JSON (no network).
+    probe     fetch page 1, save raw HTML to ./samples/, show the page shape, run the schema canary, show
+              payload/card/ld+json agreement, the governorate/district/area split of sample cards and an
+              optional pagination depth test (--deep). --diagnose only compares the transports.
+    crawl     walk the paginated result pages. One row per listing, payload first, card as cross-check.
+    validate  data-quality flags, coverage by property type and by governorate.
+    reparse   rebuild parsed columns offline from stored results pages / raw JSON (no network).
     export    write CSV / XLSX / JSONL / Parquet (atomic, typed, with a data dictionary).
     diff      new / delisted / price-changed listings between two crawl runs.
-    status    progress, runs, data-quality numbers.
-    areas     district URLs for sharding (fallback only; pagination is uncapped on the live site).
+    status    progress, runs, why the latest crawl was incomplete, rows per governorate.
+    areas     region / district URLs for sharding (fallback only).
+
+Setup
+    pip install selectolax curl_cffi
+    optional: pip install playwright && playwright install chromium   (--fetcher playwright)
+              pip install "httpx[http2]"                             (--fetcher httpx)
+
+Transport options
+    --fetcher {curl,playwright,httpx}   default curl
+    --impersonate NAME                  curl only: browser profile (default "chrome", the newest curl_cffi has)
+    --challenge-wait SECONDS            playwright only: time a JavaScript challenge gets to clear (default 30)
+
+Scope
+    The default source is every for-rent listing in Egypt. `--governorate <name>` (repeatable) narrows it to one
+    of the site's top-level regions, e.g. cairo (Greater Cairo, which includes Giza), alexandria, north-coast,
+    red-sea. A national crawl is a few thousand result pages: expect hours, not minutes. It is safe to stop with
+    Ctrl-C and run the same command again.
 
 Design notes
     * SQLite (WAL) is the source of truth. Every page commits, so Ctrl-C / crashes lose nothing.
-    * Primary data source: the JSON the page embeds (React Server Components stream). Results pages carry the
-      `initialListings` array; detail pages carry one `"listing":{...}` object (found by content signature, the
-      richest of its repeated copies is kept) plus two JSON-LD blocks: the RealEstateListing (stable source of
-      price, rooms, area, geo, images, datePosted...) and the BreadcrumbList.
-      The HTML cards of results pages are parsed too and compared field by field; on an id mismatch the page
-      falls back to cards. On detail pages payload and JSON-LD are compared the same way (`ld_*` disagreements).
-    * A "cycle" is one pass over a source's pages. An unfinished cycle resumes. After a complete one the next
-      `crawl` starts a fresh snapshot. A cycle only counts as complete when every expected page was fetched,
-      it saw >= 97% of the site total and >= 90% of the previous complete cycle. Only then do misses count.
-    * robots.txt is fetched and enforced. There is deliberately no override flag.
-    * No proxy rotation, fingerprint tricks, CAPTCHA solving, logins or phone numbers. Phone-like strings are
-      scrubbed from everything stored.
+    * Primary data source: the JSON the results page embeds (React Server Components stream, the
+      `initialListings` array). The HTML cards are parsed too and compared field by field; on an id mismatch the
+      page falls back to cards. The ld+json ItemList is used as a second cross-check.
+    * Location: the first segment of the payload's location path is the governorate (the site's top-level
+      region); district and area follow it, with "Compounds in X" style group segments skipped.
+    * Listing detail pages are never requested.
+    * A "cycle" is one pass over a source's pages. An unfinished or incomplete cycle resumes (use --refresh to
+      start over). After a complete one the next `crawl` starts a fresh snapshot. A cycle only counts as complete
+      when it reached an end (empty page, repeated ids or the safety limit), fetched every expected page (not
+      required for a repeated-ids end), it saw >= 97% of the site total and >= 90% of the previous complete
+      cycle. Only then do misses count.
+    * robots.txt is fetched, enforced and fails closed (a 404 means no rules). There is no override flag.
+      Chromium follows HTTP redirects itself, so there a redirect target is checked afterwards and a
+      disallowed response is discarded.
+    * On a normal page Chromium loads the HTML document only. Scripts run only while a challenge is pending.
+    * No stealth plugins, proxy rotation, CAPTCHA solving, logins or phone numbers. Phone-like strings are
+      scrubbed from everything stored. Only `--fetcher curl` (the default) imitates another client's TLS fingerprint.
 
 Exit codes
     0 ok | 1 error | 2 robots.txt forbids the URLs | 3 blocked | 4 missing dependency
@@ -43,18 +86,18 @@ Requires Python 3.10+.
 """
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 
 
 def _check_dependencies() -> None:
-    required = {"httpx": "httpx[http2]", "selectolax": "selectolax"}
+    required = {"selectolax": "selectolax"}   # transport packages are checked when selected
     missing = [pip for mod, pip in required.items() if importlib.util.find_spec(mod) is None]
     if missing:
         sys.stderr.write(
             "aqarmap_scraper: missing required packages: " + ", ".join(missing) + "\n"
-            f"Install with:  {sys.executable} -m pip install " + " ".join(f'"{m}"' for m in missing) + "\n"
-            "or:            pip install -r requirements.txt\n")
+            f"Install with:  {sys.executable} -m pip install " + " ".join(f'"{m}"' for m in missing) + "\n")
         raise SystemExit(4)
 
 
@@ -62,6 +105,7 @@ _check_dependencies()
 
 import argparse  # noqa: E402
 import asyncio  # noqa: E402
+import contextlib  # noqa: E402
 import csv  # noqa: E402
 import gzip  # noqa: E402
 import json  # noqa: E402
@@ -70,36 +114,39 @@ import math  # noqa: E402
 import os  # noqa: E402
 import random  # noqa: E402
 import re  # noqa: E402
-import shutil  # noqa: E402
 import sqlite3  # noqa: E402
 import statistics  # noqa: E402
 import time  # noqa: E402
 import zlib  # noqa: E402
 from collections import Counter, defaultdict  # noqa: E402
-from dataclasses import asdict, dataclass, field  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from logging.handlers import RotatingFileHandler  # noqa: E402
 from pathlib import Path  # noqa: E402
+from typing import Literal  # noqa: E402
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse  # noqa: E402
 
-import httpx  # noqa: E402
 from selectolax.lexbor import LexborHTMLParser as HTMLParser  # noqa: E402
 from selectolax.lexbor import LexborNode as Node  # noqa: E402
 
-__version__ = "4.0.0"
-SCHEMA_VERSION = 4
+__version__ = "7.0.0"
+SCHEMA_VERSION = 5
 
-DEFAULT_URL = "https://aqarmap.com.eg/en/for-rent/property-type/alexandria/"
-DEFAULT_DB = "aqarmap_alexandria_rent.db"
-DEFAULT_UA = (
+HOST = "aqarmap.com.eg"
+DEFAULT_URL = f"https://{HOST}/en/for-rent/property-type/"
+DEFAULT_DB = "aqarmap_egypt_rent.db"
+DEFAULT_RPS = 0.5
+DEFAULT_MAX_PAGES = 10_000
+HTTPX_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
-BBOX = (30.0, 31.6, 28.8, 30.5)   # generous box around Alexandria governorate: lat_min, lat_max, lng_min, lng_max
+COORD_RANGE = (22.0, 32.0, 24.0, 37.0)   # Egypt sanity range: lat_min, lat_max, lng_min, lng_max
 MIN_SITE_COVERAGE = 0.97          # a cycle is complete only if it saw >= 97% of the site's stated total ...
 MIN_PREV_RATIO = 0.90             # ... and >= 90% of the previous complete cycle's count
 SHARED_COORD_MIN = 15             # >= this many listings on identical coordinates => probable centroid
+DEFAULT_STOP_AFTER_REPEAT = 5     # pages in a row with no unseen id => end of results
 MAX_PAYLOAD_FAIL_STREAK = 5       # pages in a row without a usable payload before the run stops
 
 EXIT_OK, EXIT_ERROR, EXIT_ROBOTS, EXIT_BLOCKED, EXIT_DEPS, EXIT_STRUCTURE, EXIT_EXPORT, EXIT_INCOMPLETE = 0, 1, 2, 3, 4, 5, 6, 7
@@ -120,12 +167,20 @@ class RobotsDisallowed(RuntimeError):
     """robots.txt forbids the URLs we were asked to crawl."""
 
 
+class MissingDependency(RuntimeError):
+    """A package or browser needed by the selected transport is not installed."""
+
+
 class TransportFailure(Exception):
     """Network-level failure (DNS, TLS, timeout, reset)."""
 
 
 class PayloadError(ValueError):
     """The embedded listing payload is missing or malformed."""
+
+
+class UsageError(ValueError):
+    """The command line asks for something this tool does not do."""
 
 
 class SchemaChanged(RuntimeError):
@@ -274,7 +329,7 @@ class RobotsRules:
         rules: list[tuple[bool, str]] = []
         delay: float | None = None
         last_was_agent = False
-        for raw in text.splitlines():
+        for raw in text.lstrip("\ufeff").splitlines():
             line = raw.split("#", 1)[0].strip()
             if ":" not in line:
                 continue
@@ -325,18 +380,18 @@ class RobotsRules:
 
 
 # --------------------------------------------------------------------------- property types
-# Seeded from what the brief shows ("apartment") plus the usual Aqarmap categories. The payload slug is the
-# source of truth; a slug that is not listed here is stored as NULL, flagged `unknown_property_type`, and kept
-# verbatim in `property_type_raw`. `validate` lists every unknown slug so this set can be completed from data.
+# The payload slug comes first, then the site's own type label. If neither is listed here the type is stored as
+# NULL, flagged `unknown_property_type`, and the slug is kept in `property_type_raw`. `validate` lists those.
 RESIDENTIAL_TYPES = frozenset({
     "apartment", "villa", "duplex", "penthouse", "studio", "chalet", "townhouse", "twin-house", "roof",
     "hotel-apartment", "room", "cabin", "full-floor",
     "furnished-apartment", "furnished-villa", "furnished-duplex", "furnished-penthouse", "furnished-studio",
-    "furnished-chalet",   # slugs of detail pages; `furnished-apartment` is confirmed by the handoff spec
+    "furnished-chalet",
 })
 NON_RESIDENTIAL_TYPES = frozenset({
     "office", "shop", "clinic", "commercial", "administrative", "warehouse", "factory", "land", "building",
     "garage", "pharmacy", "restaurant", "medical", "farm", "villa-land", "whole-building", "showroom", "store",
+    "kindergarten", "corporate-branch",
 })
 CANONICAL_TYPES = RESIDENTIAL_TYPES | NON_RESIDENTIAL_TYPES
 _TYPE_ALIASES = {
@@ -344,7 +399,8 @@ _TYPE_ALIASES = {
     "studios": "studio", "chalets": "chalet", "duplexes": "duplex", "penthouses": "penthouse", "roofs": "roof",
     "lands": "land", "buildings": "building", "garages": "garage", "warehouses": "warehouse",
     "twin-houses": "twin-house", "townhouses": "townhouse", "rooms": "room", "stores": "store",
-    "commercial-store": "shop", "administrative-office": "office",
+    "commercial-store": "shop", "administrative-office": "office", "rwf": "roof",
+    "seperate-villa": "villa", "separate-villa": "villa", "duplex-garden": "duplex",   # "seperate" is the site's spelling
 }
 
 
@@ -360,14 +416,9 @@ def normalize_type_slug(slug) -> tuple[str | None, str | None]:
 
 
 def type_from_title(title: str | None) -> str | None:
-    """Fallback only when the payload has no type: the title must START with a canonical type word."""
-    if not title:
-        return None
-    m = re.match(r"\s*([A-Za-z][A-Za-z\- ]{2,20}?)\s+for\s+(?:rent|sale)\b", title, re.I)
-    if not m:
-        return None
-    cand = _TYPE_ALIASES.get(m.group(1).strip().lower().replace(" ", "-"), m.group(1).strip().lower().replace(" ", "-"))
-    return cand if cand in CANONICAL_TYPES else None
+    """Last resort when the payload has no type at all: the title must START with a canonical type word."""
+    m = re.match(r"\s*([A-Za-z][A-Za-z\- ]{2,20}?)\s+for\s+(?:rent|sale)\b", title or "", re.I)
+    return normalize_type_slug(m.group(1))[0] if m else None
 
 
 # --------------------------------------------------------------------------- prices
@@ -435,7 +486,6 @@ def _prices_from_text(text: str) -> list[tuple[float, str | None]]:
 class Card:
     id: int
     url: str
-    url_slug: str | None
     title: str | None
     price_amount: float | None
     price_period: str | None
@@ -502,8 +552,6 @@ def parse_card(node: Node, listing_id: int, base_url: str) -> Card:
     listing_anchors = [a for a in anchors if _listing_id(a.attributes.get("href")) == listing_id]
     href = listing_anchors[0].attributes.get("href") if listing_anchors else f"/en/listing/{listing_id}/"
     url = _abs_url(base_url, href)
-    slug_m = re.search(r"/listing/\d+-(?:for-rent|for-sale)-?(.*?)/?$", urlparse(url).path)
-    url_slug = (slug_m.group(1) or None) if slug_m else None
 
     text_spaced = squash(node.text(separator=" ", strip=True))
     text_piped = node.text(separator=" | ", strip=True)
@@ -575,7 +623,7 @@ def parse_card(node: Node, listing_id: int, base_url: str) -> Card:
             image_url = urljoin(base_url, src)
 
     return Card(
-        id=listing_id, url=url, url_slug=url_slug, title=title,
+        id=listing_id, url=url, title=title,
         price_amount=price_amount, price_period=price_period, price_monthly=price_monthly, daily_rate=daily_rate,
         area_sqm=float(area) if area is not None else None,
         beds=int(beds_v) if beds_v is not None else None,
@@ -655,7 +703,7 @@ def looks_like_challenge(text: str) -> bool:
     t = text[:8000].lower()
     markers = ("just a moment", "cf-browser-verification", "/cdn-cgi/challenge-platform",
                "attention required! | cloudflare", "px-captcha", "enable javascript and cookies",
-               "access denied", "verify you are human", "checking your browser")
+               "access denied", "verify you are human", "checking your browser", "gokuprops", "awswafintegration")
     return any(m in t for m in markers)
 
 
@@ -688,89 +736,21 @@ def rsc_text(html: str) -> str:
 class Payload:
     listings: list[dict]
     query: str | None
-    kind: str = "list"   # "list" = the initialListings array of a results page | "detail" = the one `"listing":{...}` of a detail page
 
 
 # keys every listing object must have for the payload to be usable at all
 HARD_KEYS = ("id", "slug", "title", "price", "area", "location", "previewDetails")
-# a detail page's listing object has its own shape (snake_case, `property_type` object, no previewDetails)
-DETAIL_HARD_KEYS = ("id", "slug", "title", "price", "area")
-_LISTING_KEY = '"listing":'
 
 
-def _populated(o) -> int:
-    """Number of non-empty leaves in an object. Used to pick the richest copy of a duplicated object."""
-    if isinstance(o, dict):
-        return sum(_populated(v) for v in o.values())
-    if isinstance(o, list):
-        return sum(_populated(v) for v in o)
-    return 0 if clean(o) is None else 1
-
-
-def decode_listing_objects(text: str) -> dict[int, list[dict]]:
-    """Every `"listing":{...}` object in the decoded RSC stream, grouped by listing id.
-
-    Found by content signature only: the key, then the object that starts at the next `{`. The object's end is
-    found by the JSON decoder itself (a string-aware bracket match), so braces inside strings cannot break it.
-    RSC row ids (`4c:`, `52`, ...) and component paths are never used: they change between Next.js builds.
-    """
-    dec = json.JSONDecoder()
-    found: dict[int, list[dict]] = defaultdict(list)
-    pos = 0
-    while True:
-        k = text.find(_LISTING_KEY, pos)
-        if k < 0:
-            break
-        j = k + len(_LISTING_KEY)
-        pos = j
-        while j < len(text) and text[j] in " \t\r\n":
-            j += 1
-        if j >= len(text) or text[j] != "{":
-            continue
-        try:
-            obj, end = dec.raw_decode(text, j)
-        except ValueError:
-            continue
-        pos = end
-        if isinstance(obj, dict):
-            lid = to_int(obj.get("id"))
-            if lid is not None:
-                obj["id"] = lid
-                found[lid].append(obj)
-    return dict(found)
-
-
-def _extract_detail_payload(text: str, html: str, target_id: int | None) -> Payload:
-    found = decode_listing_objects(text)
-    if not found:
-        raise PayloadError("neither 'initialListings' nor a decodable '\"listing\":{\"id\":...}' object was found "
-                           "in the RSC stream")
-    if target_id is None:
-        ld, _ = extract_detail_extras(html)
-        target_id = ld.get("id") if ld else None
-    if target_id in found:
-        tid = target_id
-    else:
-        # the page's own listing is repeated (header, sticky header, mobile footer); similar listings are not
-        # stored under a "listing" key, so the most repeated / richest id is the page's listing
-        tid = max(found, key=lambda i: (len(found[i]), max(_populated(o) for o in found[i])))
-        if target_id is not None:
-            log.warning("listing id %s (from the URL / JSON-LD) not found in the payload; using id %s", target_id, tid)
-    best = max(found[tid], key=_populated)   # duplicates are deduplicated by id: keep the fullest copy
-    return Payload(listings=[best], query=None, kind="detail")
-
-
-def extract_payload(html: str, target_id: int | None = None) -> Payload:
-    """Results page -> the `initialListings` array (unchanged path). A page without that array is treated as a
-    detail page: its single `"listing":{...}` object comes back as a one-item Payload(kind="detail").
-    Raises PayloadError when neither shape can be decoded."""
+def extract_payload(html: str) -> Payload:
+    """Results page -> the `initialListings` array. Raises PayloadError when the page does not carry it."""
     text = rsc_text(html)
     if not text:
         raise PayloadError("no self.__next_f stream found in the page")
     marker = '"initialListings":'
     k = text.find(marker)
     if k < 0:
-        return _extract_detail_payload(text, html, target_id)
+        raise PayloadError("'initialListings' was not found in the RSC stream")
     start = k + len(marker)
     while start < len(text) and text[start] in " \t\r\n":
         start += 1
@@ -789,121 +769,6 @@ def extract_payload(html: str, target_id: int | None = None) -> Payload:
         except ValueError:
             pass
     return Payload(listings=arr, query=query)
-
-
-# --------------------------------------------------------------------------- detail page: JSON-LD + breadcrumbs
-def _as_list(v) -> list:
-    return [] if v is None else (v if isinstance(v, list) else [v])
-
-
-def _ld_types(o: dict) -> set[str]:
-    return {str(t) for t in _as_list(o.get("@type"))}
-
-
-def _ld_num(v):
-    if isinstance(v, dict):
-        v = v.get("value")
-    return to_num(v)
-
-
-def parse_iso_utc(s) -> str | None:
-    """ISO 8601 -> 'YYYY-MM-DDTHH:MM:SSZ' in UTC. Offsets are converted, a naive time is taken as UTC.
-    Future dates are kept as they are: the site really serves them and nothing here judges them."""
-    if not isinstance(s, str) or not s.strip():
-        return None
-    t = re.sub(r"(\d)\.\d+", r"\1", s.strip())          # fractional seconds: Python < 3.11 cannot parse every length
-    t = re.sub(r"[zZ]$", "+00:00", t)
-    try:
-        dt = datetime.fromisoformat(t)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _find_ld_node(data, wanted: str) -> dict | None:
-    stack = [data]
-    while stack:
-        o = stack.pop()
-        if isinstance(o, dict):
-            if wanted in _ld_types(o):
-                return o
-            stack.extend(v for v in o.values() if isinstance(v, (dict, list)))
-        elif isinstance(o, list):
-            stack.extend(o)
-    return None
-
-
-def parse_detail_ld(node: dict) -> dict:
-    """The RealEstateListing node -> flat dict. Every value is None / [] when absent: nothing is guessed."""
-    offers = _as_list(node.get("offers"))
-    offers = offers[0] if offers and isinstance(offers[0], dict) else {}
-    item = _as_list(node.get("itemOffered")) or _as_list(offers.get("itemOffered"))
-    item = item[0] if item and isinstance(item[0], dict) else {}
-    addr = item.get("address") if isinstance(item.get("address"), dict) else {}
-    geo = item.get("geo") if isinstance(item.get("geo"), dict) else {}
-    url = clean(node.get("url")) if isinstance(node.get("url"), str) else None
-    lid = _listing_id(url) or _listing_id(str(item.get("@id") or "")) or to_int(node.get("identifier"))
-    amen = []
-    for a in _as_list(item.get("amenityFeature")):
-        if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip():
-            v = a.get("value", True)           # the site marks all of them true; an explicit false is honoured
-            if v not in (False, "false", "False", 0, "0"):
-                amen.append(a["name"].strip())
-    images = []
-    for im in _as_list(node.get("image")):
-        u = im if isinstance(im, str) else (im.get("url") or im.get("contentUrl")) if isinstance(im, dict) else None
-        if isinstance(u, str) and u.strip():
-            images.append(u.strip())
-    availability = clean(offers.get("availability"))
-    price = _ld_num(offers.get("price"))
-    return {
-        "id": lid, "name": clean(node.get("name")), "url": url,
-        "date_posted_iso": parse_iso_utc(node.get("datePosted")), "date_posted_raw": clean(node.get("datePosted")),
-        "category": clean(node.get("category")),
-        "price": price, "currency": clean(offers.get("priceCurrency")),
-        "availability": re.sub(r"^https?://schema\.org/", "", availability) if isinstance(availability, str) else None,
-        "property_type": next(iter(sorted(_ld_types(item))), None) if item else None,
-        "rooms": to_int(_ld_num(item.get("numberOfRooms"))), "baths": to_int(_ld_num(item.get("numberOfBathroomsTotal"))),
-        "area": _ld_num(item.get("floorSize")),
-        "street": clean(addr.get("streetAddress")), "country": clean(addr.get("addressCountry")),
-        "locality": clean(addr.get("addressLocality")),
-        "lat": to_num(geo.get("latitude")), "lng": to_num(geo.get("longitude")),
-        "amenities": amen, "images": images,
-    }
-
-
-def parse_breadcrumb_names(node: dict) -> list[str]:
-    els = [e for e in _as_list(node.get("itemListElement")) if isinstance(e, dict)]
-    els.sort(key=lambda e: to_num(e.get("position")) or 0)
-    out = []
-    for e in els:
-        item = e.get("item")
-        name = (item.get("name") if isinstance(item, dict) else None) or e.get("name")
-        if isinstance(name, str) and squash(name):
-            out.append(squash(name))
-    return out
-
-
-def extract_detail_extras(html: str) -> tuple[dict | None, list[str] | None]:
-    """(JSON-LD listing dict, breadcrumb names) of a detail page. Anchors: <script id="listing-details-schema"> and
-    <script id="Breadcrumb-schema">; any other ld+json script is searched as a fallback."""
-    doc = HTMLParser(html)
-    ld = crumbs = None
-    for s in doc.css("script"):
-        attrs = s.attributes
-        if attrs.get("type") != "application/ld+json" and attrs.get("id") not in ("listing-details-schema", "Breadcrumb-schema"):
-            continue
-        try:
-            data = json.loads(s.text())
-        except (ValueError, TypeError):
-            continue
-        if ld is None and (node := _find_ld_node(data, "RealEstateListing")) is not None:
-            ld = parse_detail_ld(node)
-        if crumbs is None and (node := _find_ld_node(data, "BreadcrumbList")) is not None:
-            crumbs = parse_breadcrumb_names(node) or None
-    return ld, crumbs
 
 
 def payload_problems(listings: list[dict]) -> list[str]:
@@ -949,26 +814,60 @@ def extract_ld(html: str) -> LdItemList | None:
     return None
 
 
+# location path segments that only group other places ("Compounds in New Cairo"); they are never a district or area
+_GROUP_SEGMENT_RE = re.compile(r"^(?:compounds?(?:\s+in\b.*)?|كمبوندات(?:\s.*)?)$", re.I)
+_GOVERNORATE_ALIASES = {"greater cairo": "Cairo"}
+
+
+def normalize_governorate(name: str | None) -> str | None:
+    name = squash(name or "")
+    return _GOVERNORATE_ALIASES.get(name.lower(), name) or None
+
+
+def governorate_from_url(url: str | None) -> str | None:
+    """`/en/for-rent/<type>/<region>/...` -> "Region". Fallback for rows that have no payload location."""
+    seg = [s for s in urlparse(url or "").path.split("/") if s]
+    if len(seg) < 4 or not seg[1].startswith("for-"):
+        return None
+    return normalize_governorate(seg[3].replace("-", " ").title())
+
+
 def parse_location(loc) -> dict:
-    """payload `location`: title_full_path "Alexandria / <district> / [group /] <area>" plus parent."""
+    """payload `location`: title_full_path "<governorate> / <district> / [... /] [Compounds in X /] <area>".
+
+    Positions are derived from the path, not hard-coded: segment 0 is the governorate; of the remaining segments
+    that are not group headings, the first is the district and the last (if there are two or more) is the area.
+    When a group heading sits directly under the governorate there is no district, only an area (the compound)."""
     if not isinstance(loc, dict):
         return {}
     path = [x.strip() for x in str(loc.get("title_full_path") or "").split(" / ") if x.strip()]
+    if not path:
+        return {"location_slug": loc.get("slug")}
     parent = loc.get("parent") if isinstance(loc.get("parent"), dict) else {}
-    district = path[1] if len(path) >= 2 else None
-    area = path[-1] if len(path) >= 3 else None
-    if len(path) == 2:
-        district_id = loc.get("id")
-    elif len(path) == 3:
-        district_id = parent.get("id")
-    else:
-        district_id = None  # parent is a group such as "Compounds in X", the district id is not in the object
+    leaf = len(path) - 1
+    named = [i for i in range(1, len(path)) if i == leaf or not _GROUP_SEGMENT_RE.match(path[i])]
+    district_i = area_i = None
+    if named:
+        if named[0] > 1 and _GROUP_SEGMENT_RE.match(path[1]):
+            area_i = named[-1]
+        else:
+            district_i = named[0]
+            area_i = named[-1] if len(named) > 1 else None
+    governorate = normalize_governorate(path[0])
+    district = path[district_i] if district_i is not None else None
+    area = path[area_i] if area_i is not None else None
+    district_id = None
+    if district_i is not None:
+        if district_i == leaf:
+            district_id = loc.get("id")
+        elif district_i == leaf - 1:
+            district_id = parent.get("id")
     return {
-        "district": district, "area_name": area, "district_id": district_id,
-        "area_id": loc.get("id") if len(path) >= 3 else None, "area_parent_id": parent.get("id"),
+        "governorate": governorate, "district": district, "area_name": area, "district_id": district_id,
+        "area_id": loc.get("id") if area is not None else None, "area_parent_id": parent.get("id"),
         "location_slug": loc.get("slug"),
-        "location": (f"{district} > {area}" if district and area else district),
-        "in_compound": int(any("compound" in x.lower() for x in path[2:])) if path else None,
+        "location": f"{district} > {area}" if district and area else (district or area or governorate),
+        "in_compound": int(any("compound" in x.lower() or "كمبوند" in x for x in path[1:])),
     }
 
 
@@ -994,8 +893,10 @@ def _find_key(obj, keys: tuple[str, ...]):
     return None
 
 
-def in_bbox(lat, lng) -> bool:
-    return lat is not None and lng is not None and BBOX[0] <= lat <= BBOX[1] and BBOX[2] <= lng <= BBOX[3]
+def in_egypt(lat, lng) -> bool:
+    lat_min, lat_max, lng_min, lng_max = COORD_RANGE
+    return (isinstance(lat, (int, float)) and isinstance(lng, (int, float))
+            and lat_min <= lat <= lat_max and lng_min <= lng <= lng_max)
 
 
 def to_int(v) -> int | None:
@@ -1004,8 +905,8 @@ def to_int(v) -> int | None:
 
 
 def g(o, *keys):
-    """First usable value among `keys` of dict `o`. The two payload shapes name things differently
-    (results pages: camelCase, detail pages: snake_case), so every field is looked up under both."""
+    """First usable value among `keys` of dict `o`. The payload mixes camelCase and snake_case (and rows stored by
+    v4 can hold the snake_case shape), so fields are looked up under both."""
     if not isinstance(o, dict):
         return None
     for k in keys:
@@ -1027,24 +928,6 @@ def to_flag(v) -> int | None:
 def jlist(v) -> str | None:
     """JSON text for a non-empty list / dict, else NULL (an empty list is 'no data', not a value)."""
     return json.dumps(v, ensure_ascii=False, separators=(",", ":")) if v else None
-
-
-def norm_attrs(p: dict) -> dict:
-    """`attributes` as one dict. Results pages send {rooms, baths, floor, finishType}; detail pages send a list of
-    {custom_field: {name, label}, value} where only `name` is ASCII (`label` is Arabic even on /en/ pages)."""
-    a = p.get("attributes")
-    if isinstance(a, dict):
-        return dict(a)
-    out: dict = {}
-    for it in a if isinstance(a, list) else []:
-        if not isinstance(it, dict):
-            continue
-        cf = it.get("custom_field") if isinstance(it.get("custom_field"), dict) else {}
-        name = cf.get("name") or it.get("name")
-        if isinstance(name, str) and name:
-            out.setdefault(name, it.get("value"))
-            out.setdefault(re.sub(r"[-_](\w)", lambda m: m.group(1).upper(), name), it.get("value"))   # finish-type -> finishType
-    return out
 
 
 def translation(p: dict, locale: str) -> dict:
@@ -1089,41 +972,42 @@ def _amenity_codes(v) -> list[str]:
     return out
 
 
-def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.com.eg",
-              ld: dict | None = None, crumbs: list[str] | None = None, kind: str = "list") -> tuple[dict, list[tuple]]:
-    """Merge one payload object (results-page or detail-page shape), an optional card and, on detail pages, the
-    JSON-LD block and the breadcrumbs into one listing row. Payload first, card fallback, NULL otherwise; the JSON-LD
-    wins for the fields it is the stable source of. Returns (row, disagreements); each disagreement is
-    (field, payload_value, other_value) where `ld_*` fields are payload-vs-JSON-LD and the rest payload-vs-card."""
+def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.com.eg") -> tuple[dict, list[tuple]]:
+    """Merge one payload object and its card into one listing row. Payload first, card fallback, NULL otherwise.
+    Returns (row, disagreements); each disagreement is (field, payload_value, card_value)."""
     row: dict = {}
     dis: list[tuple] = []
     P: dict = p or {}
-    ld = ld or {}
     pd_ = P.get("previewDetails") if isinstance(P.get("previewDetails"), dict) else {}
-    attrs = norm_attrs(P)
+    attrs = P.get("attributes") if isinstance(P.get("attributes"), dict) else {}
     user = P.get("user") if isinstance(P.get("user"), dict) else {}
     pt = P.get("property_type") if isinstance(P.get("property_type"), dict) else {}
     sec = P.get("section") if isinstance(P.get("section"), dict) else {}
 
-    def pv(*keys):    # previewDetails first (results pages), then the object itself (detail pages)
+    def pv(*keys):    # previewDetails first, then the object itself
         v = g(pd_, *keys)
         return v if v is not None else g(P, *keys)
+
+    def check(name, payload_value, card_value, tolerance=0.0):
+        if payload_value is not None and card_value is not None and abs(payload_value - card_value) > tolerance:
+            dis.append((name, payload_value, card_value))
 
     lid = P.get("id") if p else card.id
     row["id"] = int(lid)
     row["parse_source"] = "payload" if p else "card"
     slug = clean(P.get("slug"))
     row["slug"] = slug
-    ld_url = _abs_url(origin, ld.get("url")) if ld.get("url") else None
-    row["url"] = card.url if card and card.url else (ld_url or f"{origin}/en/listing/{lid}-{slug}/")
-    row["title"] = ld.get("name") or clean(P.get("title")) or (card.title if card else None)
+    row["url"] = card.url if card and card.url else f"{origin}/en/listing/{lid}-{slug}/"
+    row["title"] = clean(P.get("title")) or (card.title if card else None)
 
-    # --- type: payload slug only. Free text is never used.
-    ptype, raw_slug = normalize_type_slug(pd_.get("propertyTypeSlug") if clean(pd_.get("propertyTypeSlug")) else pt.get("slug"))
-    if raw_slug is None:
-        ptype = type_from_title(row["title"]) if row["title"] else None
-    row["property_type"], row["property_type_raw"] = ptype, raw_slug
-    row["property_type_title"] = clean(pd_.get("propertyTypeTitle")) or clean(pt.get("title"))
+    # --- type: payload slug, else the site's own type label. Seller text only when the payload has neither.
+    ptype, raw_slug = normalize_type_slug(clean(pd_.get("propertyTypeSlug")) or pt.get("slug"))
+    type_label = clean(pd_.get("propertyTypeTitle")) or clean(pt.get("title"))
+    if ptype is None:
+        ptype = normalize_type_slug(type_label)[0]
+    if ptype is None and raw_slug is None:
+        ptype = type_from_title(row["title"])
+    row["property_type"], row["property_type_raw"], row["property_type_title"] = ptype, raw_slug, type_label
 
     # --- price. Payment plans are the payload's own statement of the monthly (30 d) and daily (1 d) price.
     call_req = bool(g(P, "isCallRequest", "is_call_request"))
@@ -1131,48 +1015,31 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     pay_price = to_num(clean(P.get("price"))) if p else None
     if call_req or not pay_price:
         pay_price = None
-    ld_price = None if call_req or not ld.get("price") else float(ld["price"])
-    if ld_price is not None and pay_price is not None and abs(ld_price - float(pay_price)) > 0.5:
-        dis.append(("ld_price", pay_price, ld_price))
     c_amt = card.price_amount if card else None
-    amount = ld_price if ld_price is not None else (float(pay_price) if pay_price is not None else c_amt)
+    amount = float(pay_price) if pay_price is not None else c_amt
     period = card.price_period if card else None
     if period is None and amount is not None:
-        for pl in plans:                                   # no card on a detail page: the plan that matches the headline
+        for pl in plans:                                   # period not on the card: the plan that matches the headline
             dur, val = to_num(pl.get("duration")), to_num(clean(pl.get("price")))
             if val is not None and abs(float(val) - amount) < 0.5 and dur in DURATION_PERIOD:
                 period = DURATION_PERIOD[dur]
                 break
-    if amount is not None and p and c_amt is not None and abs(float(pay_price or 0) - c_amt) > 0.5 and pay_price is not None:
-        dis.append(("price", pay_price, c_amt))
+    check("price", pay_price, c_amt, 0.5)
     plan_month, plan_day = plan_price(plans, 30), plan_price(plans, 1)
     mon = plan_month if plan_month is not None else monthly_equiv(amount, period)
     daily = plan_day if plan_day is not None else (amount if period == "day" else (card.daily_rate if card else None))
     row.update(price_amount=amount, price_period=period, price_monthly=round(mon, 2) if mon is not None else None,
-               daily_rate=daily, is_call_request=int(call_req), currency=ld.get("currency") or "EGP")
+               daily_rate=daily, is_call_request=int(call_req), currency="EGP")
 
     # --- area
     pay_area = to_num(clean(P.get("area"))) if p else None
     c_area = card.area_sqm if card else None
-    if pay_area is not None and c_area is not None and abs(pay_area - c_area) > 0.5:
-        dis.append(("area", pay_area, c_area))
-    ld_area = ld.get("area")
-    if ld_area is not None and pay_area is not None and abs(ld_area - pay_area) > 0.5:
-        dis.append(("ld_area", pay_area, ld_area))
-    area = ld_area if ld_area is not None else pay_area
-    row["area_sqm"] = float(area) if area is not None else c_area
+    check("area", pay_area, c_area, 0.5)
+    row["area_sqm"] = float(pay_area) if pay_area is not None else c_area
 
     # --- beds / baths: residential only, raw kept
     beds_raw = clean(attrs.get("rooms")) if p else (card.beds if card else None)
     baths_raw = clean(attrs.get("baths")) if p else (card.baths if card else None)
-    if ld.get("rooms") is not None:
-        if beds_raw is not None and to_int(beds_raw) != ld["rooms"]:
-            dis.append(("ld_beds", beds_raw, ld["rooms"]))
-        beds_raw = ld["rooms"]
-    if ld.get("baths") is not None:
-        if baths_raw is not None and to_int(baths_raw) != ld["baths"]:
-            dis.append(("ld_baths", baths_raw, ld["baths"]))
-        baths_raw = ld["baths"]
     row["beds_raw"], row["baths_raw"] = (str(beds_raw) if beds_raw is not None else None,
                                         str(baths_raw) if baths_raw is not None else None)
     residential = ptype in RESIDENTIAL_TYPES
@@ -1180,10 +1047,8 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     row["beds"] = b if residential else None
     row["baths"] = ba if residential else None
     if p and card:
-        if b is not None and card.beds is not None and b != card.beds:
-            dis.append(("beds", b, card.beds))
-        if ba is not None and card.baths is not None and ba != card.baths:
-            dis.append(("baths", ba, card.baths))
+        check("beds", b, card.beds)
+        check("baths", ba, card.baths)
 
     row["floor"] = clean(attrs.get("floor"))
     row["finish_type"] = clean(attrs.get("finishType"))
@@ -1194,14 +1059,17 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
 
     # --- location
     loc = parse_location(P.get("location"))
-    row["district"] = loc.get("district") or (card.district if card else None) or ld.get("locality")
-    row["area_name"] = loc.get("area_name") or (card.area_name if card else None)
-    row["district_id"], row["area_id"] = loc.get("district_id"), loc.get("area_id")
-    row["area_parent_id"], row["location_slug"] = loc.get("area_parent_id"), loc.get("location_slug")
-    row["location"] = loc.get("location") or (card.location if card else None)
-    row["in_compound"] = loc.get("in_compound")
     row["district_url"] = card.district_url if card else None
     row["area_url"] = card.area_url if card else None
+    row["governorate"] = (loc.get("governorate") or governorate_from_url(row["district_url"])
+                          or governorate_from_url(row["area_url"]))
+    # the card breadcrumbs are used only when the payload has no location path at all (never mixed segment by segment)
+    src = loc if loc.get("location") else {"district": card.district, "area_name": card.area_name,
+                                           "location": card.location} if card else {}
+    row["district"], row["area_name"], row["location"] = src.get("district"), src.get("area_name"), src.get("location")
+    row["district_id"], row["area_id"] = loc.get("district_id"), loc.get("area_id")
+    row["area_parent_id"], row["location_slug"] = loc.get("area_parent_id"), loc.get("location_slug")
+    row["in_compound"] = loc.get("in_compound")
 
     # --- advertiser: NULL = no data, never "owner"
     uid = user.get("id")
@@ -1219,35 +1087,31 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
     row["photo_count"] = to_int(pc) if pc is not None else (card.photo_count if card else (len(plist) if plist else None))
     big = pd_.get("largePhotos")
     photos = [x.get("src") for x in big if isinstance(x, dict) and x.get("src")] if isinstance(big, list) else None
-    row["photos"] = json.dumps(photos) if photos else (json.dumps(ld["images"]) if ld.get("images") else None)
+    row["photos"] = json.dumps(photos) if photos else None
     row["image_url"] = card.image_url if card else None
     row["updated_at"] = pv("updatedAt", "updated_at")
 
-    # --- fields the brief hopes might exist in the payload (taken only when really present)
+    # --- rarely carried by results pages: taken only when really present
     body = {k: v for k, v in P.items() if k != "user"}       # a seller's own created_at is not the listing's posting date
     posted = _find_key(body, _POSTED_KEYS) if p else None
-    row["posted_date"] = str(posted) if posted is not None else ld.get("date_posted_iso")
+    row["posted_date"] = str(posted) if posted is not None else None
     fur = _find_key(body, _FURNISHED_KEYS) if p else None
     row["furnished"] = ("yes" if fur in (True, 1, "1", "true", "yes") else "no") if fur is not None else (
-        "yes" if isinstance(raw_slug, str) and raw_slug.lower().startswith("furnished-") else None)
-    lat, lng = ld.get("lat"), ld.get("lng")
-    if lat is None or lng is None:
-        lat, lng = (to_num(_find_key(body, _LAT_KEYS)), to_num(_find_key(body, _LNG_KEYS))) if p else (None, None)
-    row["lat"], row["lng"] = (lat, lng) if in_bbox(lat, lng) else (None, None)
+        "yes" if (ptype or "").startswith("furnished-") else None)
+    lat, lng = (to_num(_find_key(body, _LAT_KEYS)), to_num(_find_key(body, _LNG_KEYS))) if p else (None, None)
+    row["lat"], row["lng"] = (lat, lng) if in_egypt(lat, lng) else (None, None)
     row["payment_method"] = to_int(P.get("payment_method"))
     row["payment_method_label"] = pv("paymentMethodLabel", "payment_method_label")
     row["payment_duration"] = to_int(plans[0].get("duration")) if plans else None
     row["category"] = clean(P.get("category"))
     row["has_map"] = int(bool(pd_.get("hasMap"))) if "hasMap" in pd_ else None
 
-    # --- v4: payload-sourced detail fields (results pages carry some of them too; absent keys stay NULL)
+    # --- extended payload fields (absent keys stay NULL)
     ar = translation(P, "ar")
-    cat_ld = ld.get("category")
-    sec_slug = clean(sec.get("slug")) or (re.search(r"/listing/\d+-(for-rent|for-sale)", row["url"] or "") or [None, None])[1] \
-        or ({"forrent": "for-rent", "forsale": "for-sale"}.get(str(cat_ld).lower()) if cat_ld else None)
+    sec_slug = clean(sec.get("slug")) or (re.search(r"/listing/\d+-(for-rent|for-sale)", row["url"] or "") or [None, None])[1]
     row.update(
         section_slug=sec_slug,
-        address=g(P, "address") or ld.get("street"),
+        address=g(P, "address"),
         description_en=g(P, "description"),
         status=to_int(P.get("status")), status_label=pv("status_label", "statusLabel"),
         reference_number=(str(g(P, "reference_number", "referenceNumber")) if g(P, "reference_number", "referenceNumber") is not None else None),
@@ -1267,52 +1131,18 @@ def build_row(p: dict | None, card: Card | None, origin: str = "https://aqarmap.
         translations_ar_address=clean(ar.get("address")),
         property_view_label=pv("property_view_label", "propertyViewLabel"),
         property_type_amenities_json=jlist(_amenity_codes(pt.get("amenities"))),
-        # JSON-LD (detail pages)
-        date_posted_iso=ld.get("date_posted_iso"), availability=ld.get("availability"), country=ld.get("country"),
-        amenities_jsonld=jlist(ld.get("amenities")), images_jsonld=jlist(ld.get("images")),
-        category_ld=cat_ld, property_type_ld=ld.get("property_type"),
-        breadcrumb_path=jlist(crumbs), payload_kind=kind if p else None,
     )
 
     row["card_text"] = card.card_text if card else None
     row["card_html"] = zlib.compress(card.card_html.encode("utf-8"), 6) if card else None
     row["raw_json"] = zjson(scrub_payload(p)) if p else None
-    # detail-primary rows keep their JSON-LD and breadcrumbs so `reparse` can rebuild every column offline
-    row["raw_aux_json"] = zjson(scrub_payload({"kind": "detail", "ld": ld or None, "crumbs": crumbs})) if p and kind == "detail" else None
     return row, dis
-
-
-# columns that a detail record may only fill when the existing row has NULL there (results-page data wins)
-_DETAIL_FILL_EXCLUDE = {"url", "parse_source", "card_text", "card_advertiser", "badges", "image_url", "district_url", "area_url"}
-
-
-def merge_rows(base: dict, det: dict, prefer_detail: bool = False) -> dict:
-    """Combine a results-page row with a detail-page row of the same listing. Old v3 columns: `base` wins and `det`
-    only fills NULLs (or the reverse with prefer_detail, used when the detail page was crawled on purpose to refresh
-    the record). v4 columns: a non-NULL detail value wins, because the detail page is the richer source."""
-    out = dict(base)
-    for c in (c for c in CORE_PARSE_COLS if c not in _DETAIL_FILL_EXCLUDE):
-        b, d = base.get(c), det.get(c)
-        out[c] = (d if d is not None else b) if prefer_detail else (b if b is not None else d)
-    for c in NEW_COL_NAMES:
-        if det.get(c) is not None:
-            out[c] = det[c]
-    return out
-
-
-def aux_detail_row(aux: dict | None, origin: str) -> tuple[dict | None, bool]:
-    """Stored enrichment bundle -> (detail row rebuilt from it, prefer_detail). Offline, no network."""
-    dl = (aux or {}).get("detail_listing")
-    if not dl:
-        return None, False
-    det, _ = build_row(dl, None, origin, ld=aux.get("ld"), crumbs=aux.get("crumbs"), kind="detail")
-    return det, bool(aux.get("prefer_detail"))
 
 
 @dataclass
 class PageParse:
     rows: list[dict]
-    disagreements: list[tuple]           # (listing_id, field, payload_value, card_or_jsonld_value)
+    disagreements: list[tuple]           # (listing_id, field, payload_value, card_value)
     total: int | None
     cards: list[Card]
     payload: Payload | None = None
@@ -1321,64 +1151,19 @@ class PageParse:
     id_match: bool | None = None
     ld_match: bool | None = None
     notes: list[str] = field(default_factory=list)
-    kind: str = "list"                   # "list" = results page | "detail" = one listing page
-    detail_ld: dict | None = None        # detail pages: the parsed RealEstateListing JSON-LD
-    crumbs: list[str] | None = None      # detail pages: breadcrumb names
-
-
-def is_listing_url(url: str) -> bool:
-    """True for a single-listing URL (…/listing/<id>-…), false for a results URL."""
-    return bool(LISTING_HREF_RE.search(urlparse(url).path))
-
-
-def _parse_detail_page(html: str, url: str, origin: str, payload: Payload, notes: list[str]) -> PageParse:
-    ld, crumbs = extract_detail_extras(html)
-    p = payload.listings[0]
-    if ld is None:
-        notes.append("JSON-LD RealEstateListing block (#listing-details-schema) not found; using the RSC payload only")
-    elif ld.get("id") is not None and ld["id"] != p.get("id"):
-        notes.append(f"JSON-LD id {ld['id']} != payload id {p.get('id')}; ignoring the JSON-LD block")
-        ld = None
-    if crumbs is None:
-        notes.append("breadcrumb schema (#Breadcrumb-schema) not found")
-    missing = [k for k in DETAIL_HARD_KEYS if k not in p]
-    if missing:
-        notes.append("detail payload is missing keys: " + ", ".join(missing))
-    row, dis = build_row(p, None, origin, ld=ld, crumbs=crumbs, kind="detail")
-    return PageParse(rows=[row], disagreements=[(row["id"], f, a, b) for f, a, b in dis], total=1, cards=[],
-                     payload=payload, parse_source="payload", id_match=True, ld_match=None if ld is None else True,
-                     notes=notes, kind="detail", detail_ld=ld, crumbs=crumbs)
-
-
-def parse_detail_record(html: str, url: str) -> PageParse:
-    """One detail page -> a PageParse with exactly one row. Raises PayloadError when the page carries no
-    decodable listing object (callers turn that into SchemaChanged)."""
-    origin = "{0.scheme}://{0.netloc}".format(urlparse(url))
-    payload = extract_payload(html, _listing_id(url))
-    if payload.kind != "detail":
-        raise PayloadError("the page carries a results payload (initialListings), not a single listing")
-    return _parse_detail_page(html, url, origin, payload, [])
 
 
 def parse_page(html: str, url: str) -> PageParse:
-    """Pure function: one page -> merged rows plus every cross-check result. A results page yields one row per
-    card (payload first, cards cross-checked). A detail page yields one row from its payload + JSON-LD."""
+    """Pure function: one results page -> merged rows plus every cross-check result (payload first, cards
+    cross-checked). Without a usable `initialListings` payload the page is parsed from its cards, with a note."""
     origin = "{0.scheme}://{0.netloc}".format(urlparse(url))
     notes: list[str] = []
     payload = None
     try:
-        payload = extract_payload(html, _listing_id(url) if is_listing_url(url) else None)
+        payload = extract_payload(html)
     except PayloadError as e:
-        if is_listing_url(url):
-            raise                        # a detail page without a decodable listing is a structure change, not a fallback case
         notes.append(f"payload unavailable: {e}")
-    if payload is not None and payload.kind == "detail" and (is_listing_url(url) or "listing-card" not in html):
-        return _parse_detail_page(html, url, origin, payload, notes)
-
     pr = parse_listing_page(html, url)
-    if payload is not None and payload.kind != "list":
-        notes.append("page has listing cards but only a single-listing payload; ignoring the payload")
-        payload = None
     ld = extract_ld(html)
     card_ids = [c.id for c in pr.cards]
     id_match = ld_match = None
@@ -1411,21 +1196,28 @@ def parse_page(html: str, url: str) -> PageParse:
                      notes=notes)
 
 
-def sort_hints(html: str) -> list[str]:
-    """Look for a sort control: <select>/<a> with sort/order params, and sort-ish keys in the RSC stream."""
-    out: list[str] = []
+def page_shape(html: str) -> dict:
+    """Which structures the page carries. Compare this when the canary fails."""
     doc = HTMLParser(html)
-    for a in doc.css("a[href*='sort'], a[href*='order']"):
-        out.append(f"link: {(a.attributes.get('href') or '')[:140]}")
-    for s in doc.css("select"):
-        opts = [(o.attributes.get("value"), squash(o.text(strip=True))) for o in s.css("option")][:12]
-        out.append(f"select name={s.attributes.get('name')!r}: {opts}")
-    text = rsc_text(html)
-    for m in re.finditer(r'"(?:sort|sortBy|sort_by|order|orderBy|sortOptions?)[A-Za-z]*":\s*(\[[^\]]{0,300}\]|"[^"]{0,80}"|\{[^}]{0,300}\})', text):
-        out.append("rsc: " + m.group(0)[:200])
-        if len(out) > 25:
-            break
-    return list(dict.fromkeys(out))[:25]
+    ld_types: list[str] = []
+    for s in doc.css('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(s.text())
+        except (ValueError, TypeError):
+            ld_types.append("<invalid JSON>")
+            continue
+        for o in data if isinstance(data, list) else [data]:
+            if isinstance(o, dict):
+                ld_types.append(str(o.get("@type") or ("@graph" if "@graph" in o else "?")))
+    stream = rsc_text(html)
+    title = doc.css_first("title")
+    return {"chars": len(html), "title": squash(title.text()) if title else None,
+            "next_f_chunks": html.count(_PUSH), "rsc_chars": len(stream),
+            "initialListings_in_rsc": '"initialListings":' in stream,
+            "listing_like_rsc_keys": sorted(set(re.findall(r'"(\w*[Ll]istings\w*)":\[', stream)))[:12],
+            "__NEXT_DATA__": "__NEXT_DATA__" in html, "ld_json_types": ld_types,
+            "article.listing-card": len(doc.css("article.listing-card")),
+            "listing_links": len(doc.css("a[href*='/listing/']"))}
 
 
 def schema_canary(pp: PageParse) -> list[str]:
@@ -1441,8 +1233,6 @@ def schema_canary(pp: PageParse) -> list[str]:
     if pp.payload is None:
         bad.extend(pp.notes or ["payload missing"])
     else:
-        if pp.payload.kind != "list":
-            bad.append("payload is a single listing object, not the initialListings array")
         if not pp.payload.listings:
             bad.append("initialListings is empty")
         bad.extend(payload_problems(pp.payload.listings))
@@ -1453,263 +1243,38 @@ def schema_canary(pp: PageParse) -> list[str]:
     return bad
 
 
-def detail_canary(pp: PageParse) -> list[str]:
-    """Problems with a detail page that mean its layout changed or the record is not usable. [] = healthy."""
-    bad: list[str] = []
-    if pp.kind != "detail" or len(pp.rows) != 1:
-        return ["page did not parse into exactly one detail record"]
-    row = pp.rows[0]
-    bad.extend(n for n in pp.notes if "missing keys" in n or "JSON-LD" in n)
-    if pp.parse_source != "payload":
-        bad.append("record was not built from the embedded payload")
-    for f in ("title", "area_sqm"):
-        if row.get(f) is None:
-            bad.append(f"'{f}' is empty")
-    if row.get("price_amount") is None and not row.get("is_call_request"):
-        bad.append("no price and the listing is not 'call for price'")
-    if row.get("price_amount") is not None and row.get("price_period") is None and not row.get("price_monthly"):
-        bad.append("price found but its period could not be determined (no matching payment plan)")
-    if pp.detail_ld is not None and row.get("price_amount") and pp.detail_ld.get("price") \
-            and abs(row["price_amount"] - pp.detail_ld["price"]) > 0.5:
-        bad.append("price differs between payload and JSON-LD")
-    return bad
-
-
-def spec_checks(row: dict) -> list[tuple[str, bool]]:
-    """Structural assertions from the handoff spec's validation checklist that hold for ANY listing
-    (the id-specific values of the sample record are deliberately not hard-coded here)."""
-    def isnum(v):
-        return isinstance(v, (int, float)) and not isinstance(v, bool)
-    photos = json.loads(row["images_jsonld"]) if row.get("images_jsonld") else []
-    dp = row.get("date_posted_iso")
-    plans = json.loads(row["payment_plans_json"]) if row.get("payment_plans_json") else []
-    return [
-        ("id is an int", isinstance(row.get("id"), int)),
-        ("url contains the listing id", f"/listing/{row.get('id')}" in (row.get("url") or "")),
-        ("price positive (or call for price)", bool(row.get("is_call_request")) or (isnum(row.get("price_amount")) and row["price_amount"] > 0)),
-        ("currency set", bool(row.get("currency"))),
-        ("date_posted_iso is a tz-aware UTC timestamp", bool(dp) and dp.endswith("Z")),
-        ("lat/lng in range", row.get("lat") is None or (-90 <= row["lat"] <= 90 and -180 <= row["lng"] <= 180)),
-        ("JSON-LD images are https URLs", all(u.startswith("https://") for u in photos)),
-        ("section_slug is for-rent / for-sale", row.get("section_slug") in ("for-rent", "for-sale")),
-        ("payment plans keep durations", all("duration" in p for p in plans)),
-        ("price_monthly agrees with the 30-day plan",
-         next((float(p["price"]) for p in plans if to_num(p.get("duration")) == 30 and p.get("price")), None) in (None, row.get("price_monthly"))),
-        ("daily_rate agrees with the 1-day plan",
-         next((float(p["price"]) for p in plans if to_num(p.get("duration")) == 1 and p.get("price")), None) in (None, row.get("daily_rate"))),
-        ("no phone number stored in raw_json", not re.search(r"\+\d{6,}", json.dumps(unzjson(row["raw_json"]), ensure_ascii=False))),
-    ]
-
-
-# --------------------------------------------------------------------------- parsing: detail pages (DOM labels, fallback only)
-DETAIL_LABELS: dict[str, list[str]] = {
-    "detail_posted_date": ["date posted", "posted", "posted on", "listed on", "تاريخ النشر"],
-    "detail_updated_date": ["date updated", "updated", "last updated", "تاريخ التحديث"],
-    "detail_area_sqm": ["built-up area", "built up area", "area", "size", "المساحة"],
-    "detail_beds": ["bedrooms", "bed rooms", "beds", "غرف النوم", "غرف"],
-    "detail_baths": ["bathrooms", "baths", "bath", "الحمامات"],
-    "detail_floor": ["floor", "الدور"],
-    "detail_view": ["view", "الإطلالة"],
-    "detail_year_built": ["year built", "built year", "سنة البناء"],
-    "detail_finishing": ["finishing", "finish", "التشطيب"],
-    "detail_furnished": ["furnished", "furnishing", "مفروش"],
-    "detail_seller_type": ["seller type", "seller", "advertiser type", "نوع المعلن"],
-    "detail_payment": ["payment method", "payment terms", "payment", "طريقة الدفع"],
-    "detail_reference": ["reference number", "reference no", "reference", "ref no", "ref", "رقم المرجع"],
-    "detail_property_type": ["property type", "type", "نوع العقار"],
-    "detail_reception": ["reception", "reception rooms", "receptions", "ريسبشن"],
-}
-_ALL_LABELS = {s for syns in DETAIL_LABELS.values() for s in syns} | {"reception", "reception rooms", "listing id", "property id"}
-_DATE_FORMATS = ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y")
-_SIMILAR_RE = re.compile(r"similar|related|recommend|you may also|more listings|people also", re.I)
-
-
-def norm_label(s: str) -> str:
-    return re.sub(r"[^a-z0-9؀-ۿ \-]", "", s.lower()).strip()
-
-
-def parse_date(s: str | None) -> str | None:
-    if not s:
-        return None
-    s = squash(norm_digits(s))
-    for f in _DATE_FORMATS:
-        try:
-            return datetime.strptime(s, f).date().isoformat()
-        except ValueError:
-            continue
-    return s
-
-
-def pairs_from_lines(lines: list[str]) -> dict[str, str]:
-    pairs: dict[str, str] = {}
-    for i, line in enumerate(lines):
-        if ":" in line and len(line) < 140:
-            label, val = (x.strip() for x in line.split(":", 1))
-            if val and 0 < len(label) < 40:
-                pairs.setdefault(norm_label(label), val)
-        nl = norm_label(line)
-        if nl in _ALL_LABELS and i + 1 < len(lines):
-            nxt = lines[i + 1]
-            if norm_label(nxt) not in _ALL_LABELS and len(nxt) < 200:
-                pairs.setdefault(nl, nxt)
-    return pairs
-
-
-def _walk(obj, keys: set[str]):
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in keys and not isinstance(v, (dict, list)):
-                yield k, v
-            else:
-                yield from _walk(v, keys)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _walk(v, keys)
-
-
-def _drop_similar_sections(doc: HTMLParser) -> None:
-    for n in doc.css("section,aside,div,ul"):
-        ident = f"{n.attributes.get('class') or ''} {n.attributes.get('id') or ''} {n.attributes.get('aria-label') or ''}"
-        if ident.strip() and _SIMILAR_RE.search(ident):
-            n.decompose()
-
-
-def parse_detail(html: str, url: str) -> dict:
-    """Detail page DOM -> detail_* values only. These are FALLBACKS: payload / JSON-LD values win and detail_* only
-    fills NULLs (see load_rows). Photos are deliberately NOT read from here (the payload and JSON-LD have them; this
-    page also carries 'similar listings' thumbnails). 'Similar' sections are removed first."""
-    doc = HTMLParser(html)
-    out: dict = {}
-    h1 = doc.css_first("h1")
-    full_title = squash(h1.text(strip=True)) if h1 is not None else None
-    if not full_title:
-        t = doc.css_first("title")
-        full_title = squash(t.text(strip=True)) if t is not None else None
-    out["detail_full_title"] = full_title
-
-    lat = lng = None
-    for s in doc.css('script[type="application/ld+json"]'):
-        try:
-            data = json.loads(s.text())
-        except (ValueError, TypeError):
-            continue
-        for k, v in _walk(data, {"latitude", "longitude"}):
-            num = to_num(v)
-            if k == "latitude" and lat is None:
-                lat = num
-            elif k == "longitude" and lng is None:
-                lng = num
-    if lat is None or lng is None:
-        mlat = re.search(r'"lat(?:itude)?"\s*:\s*"?(-?\d{1,3}\.\d+)', html)
-        mlng = re.search(r'"(?:lng|lon|longitude)"\s*:\s*"?(-?\d{1,3}\.\d+)', html)
-        if mlat and mlng:
-            lat, lng = to_num(mlat.group(1)), to_num(mlng.group(1))
-    if lat is not None and not in_bbox(lat, lng):
-        log.debug("rejecting coordinates outside bounding box: %s,%s (%s)", lat, lng, url)
-        lat = lng = None
-    out["detail_lat"], out["detail_lng"] = lat, lng
-
-    _drop_similar_sections(doc)
-    root = doc.css_first("main") or doc.body or doc
-    pairs: dict[str, str] = {}
-    for tr in root.css("tr"):
-        cells = [squash(c.text(strip=True)) for c in tr.css("th,td")]
-        if len(cells) == 2 and cells[0] and cells[1]:
-            pairs.setdefault(norm_label(cells[0]), cells[1])
-    for dt in root.css("dt"):
-        dd = dt.next
-        while dd is not None and dd.tag != "dd":
-            dd = dd.next
-        if dd is not None:
-            k, v = squash(dt.text(strip=True)), squash(dd.text(strip=True))
-            if k and v:
-                pairs.setdefault(norm_label(k), v)
-    for n in root.css("script,style,noscript,svg,nav,footer"):
-        n.decompose()
-    text = root.text(separator="\n", strip=True)
-    lines = [squash(x) for x in text.split("\n") if x.strip()]
-    cut = next((i for i, ln in enumerate(lines) if len(ln) < 60 and _SIMILAR_RE.search(ln)), None)
-    if cut is not None:
-        lines = lines[:cut]
-    for k, v in pairs_from_lines(lines).items():
-        pairs.setdefault(k, v)
-    out.update(map_detail_pairs(pairs))
-    out["detail_attrs_json"] = json.dumps(pairs, ensure_ascii=False) if pairs else None
-    out["detail_text"] = scrub_phones("\n".join(lines)[:60_000])
-    return out
-
-
-def map_detail_pairs(pairs: dict[str, str]) -> dict:
-    out: dict = {}
-    for col, syns in DETAIL_LABELS.items():
-        val = next((pairs[s] for s in syns if s in pairs), None)
-        if val is None:
-            continue
-        if col == "detail_area_sqm":
-            out[col] = first_number(val)
-        elif col in ("detail_beds", "detail_baths"):
-            n = first_number(val)
-            out[col] = int(n) if n is not None else None
-        elif col in ("detail_posted_date", "detail_updated_date"):
-            out[col] = parse_date(val)
-        else:
-            out[col] = val[:200]
-    return out
-
-
-def reparse_detail_from_text(detail_text: str) -> dict:
-    lines = [x for x in detail_text.split("\n") if x.strip()]
-    return map_detail_pairs(pairs_from_lines(lines))
-
-
 # --------------------------------------------------------------------------- storage
-LISTING_COLS: list[tuple[str, str]] = [
-    ("id", "INTEGER PRIMARY KEY"), ("url", "TEXT NOT NULL"), ("slug", "TEXT"), ("url_slug", "TEXT"),
-    ("title", "TEXT"),
-    ("property_type", "TEXT"), ("property_type_raw", "TEXT"), ("property_type_title", "TEXT"),
-    ("price_amount", "REAL"), ("price_period", "TEXT"), ("price_monthly", "REAL"), ("daily_rate", "REAL"),
-    ("is_call_request", "INTEGER"), ("currency", "TEXT DEFAULT 'EGP'"),
-    ("area_sqm", "REAL"), ("beds", "INTEGER"), ("baths", "INTEGER"), ("beds_raw", "TEXT"), ("baths_raw", "TEXT"),
-    ("floor", "TEXT"), ("finish_type", "TEXT"), ("year_built", "TEXT"), ("view_code", "INTEGER"),
-    ("district", "TEXT"), ("area_name", "TEXT"), ("district_id", "INTEGER"), ("area_id", "INTEGER"),
-    ("area_parent_id", "INTEGER"), ("location_slug", "TEXT"), ("location", "TEXT"), ("in_compound", "INTEGER"),
-    ("district_url", "TEXT"), ("area_url", "TEXT"),
-    ("advertiser_id", "INTEGER"), ("advertiser_name", "TEXT"), ("card_advertiser", "TEXT"),
-    ("has_paid_logo", "INTEGER"), ("featured_type", "TEXT"), ("badges", "TEXT"),
-    ("photo_count", "INTEGER"), ("photos", "TEXT"), ("image_url", "TEXT"),
-    ("updated_at", "TEXT"), ("posted_date", "TEXT"), ("furnished", "TEXT"), ("lat", "REAL"), ("lng", "REAL"),
-    ("payment_method", "INTEGER"), ("payment_method_label", "TEXT"), ("payment_duration", "INTEGER"),
-    ("category", "TEXT"), ("has_map", "INTEGER"), ("parse_source", "TEXT"),
-    ("card_text", "TEXT"), ("card_html", "BLOB"), ("raw_json", "BLOB"),
-    ("source", "TEXT"), ("page", "INTEGER"),
-    ("first_seen", "TEXT"), ("last_seen", "TEXT"), ("first_seen_run", "INTEGER"), ("last_seen_run", "INTEGER"),
-    ("active", "INTEGER DEFAULT 1"), ("missed_runs", "INTEGER DEFAULT 0"), ("delisted_run", "INTEGER"),
-    ("flags", "TEXT"),
-    ("detail_status", "TEXT"), ("detail_fetched_at", "TEXT"), ("detail_full_title", "TEXT"),
-    ("detail_posted_date", "TEXT"), ("detail_updated_date", "TEXT"), ("detail_area_sqm", "REAL"),
-    ("detail_beds", "INTEGER"), ("detail_baths", "INTEGER"), ("detail_floor", "TEXT"), ("detail_view", "TEXT"),
-    ("detail_year_built", "TEXT"), ("detail_finishing", "TEXT"), ("detail_furnished", "TEXT"),
-    ("detail_seller_type", "TEXT"), ("detail_payment", "TEXT"), ("detail_lat", "REAL"), ("detail_lng", "REAL"),
-    ("detail_attrs_json", "TEXT"), ("detail_text", "BLOB"),
-]
-# v4: everything the detail page adds. Payload-sourced and JSON-LD-sourced columns live side by side; results pages
-# fill the payload-sourced ones when they carry the key. Order is the order of the migration, not of the export.
-NEW_COLS_V4: list[tuple[str, str]] = [
-    ("section_slug", "TEXT"), ("address", "TEXT"), ("description_en", "TEXT"), ("status", "INTEGER"),
-    ("status_label", "TEXT"), ("reference_number", "TEXT"), ("is_featured", "INTEGER"), ("was_featured", "INTEGER"),
-    ("is_hold", "INTEGER"), ("accepts_messages", "INTEGER"), ("has_whatsapp", "INTEGER"), ("video_url", "TEXT"),
-    ("brochure", "TEXT"), ("meta_title", "TEXT"), ("meta_description", "TEXT"), ("price_per_meter", "REAL"),
-    ("seller_type", "INTEGER"), ("seller_active_listings", "INTEGER"), ("seller_score", "REAL"),
-    ("seller_logo_url", "TEXT"), ("seller_photo_url", "TEXT"), ("amenities_codes", "TEXT"),
-    ("payment_plans_json", "TEXT"), ("translations_ar_title", "TEXT"), ("translations_ar_description", "TEXT"),
-    ("translations_ar_address", "TEXT"), ("property_view_label", "TEXT"), ("property_type_amenities_json", "TEXT"),
-    ("date_posted_iso", "TEXT"), ("availability", "TEXT"), ("country", "TEXT"), ("amenities_jsonld", "TEXT"),
-    ("images_jsonld", "TEXT"), ("category_ld", "TEXT"), ("property_type_ld", "TEXT"), ("breadcrumb_path", "TEXT"),
-    ("payload_kind", "TEXT"),
-]
-NEW_COL_NAMES = [c for c, _ in NEW_COLS_V4]
-LISTING_COLS += [*NEW_COLS_V4, ("raw_aux_json", "BLOB"), ("detail_reference", "TEXT"),
-                 ("detail_property_type", "TEXT"), ("detail_reception", "TEXT")]
+def _cols(spec: str) -> list[tuple[str, str]]:
+    """"a b:REAL" -> [("a", "TEXT"), ("b", "REAL")]"""
+    return [(name, kind or "TEXT") for name, _, kind in (item.partition(":") for item in spec.split())]
+
+
+# A listing, defined once. The group decides what a new sighting does to the column:
+#   CORE  overwritten      EXT, BLOB  kept when the sighting has nothing      STATE  crawl bookkeeping
+_CORE = _cols("""
+    url slug title property_type property_type_raw property_type_title price_amount:REAL price_period
+    price_monthly:REAL daily_rate:REAL is_call_request:INTEGER currency area_sqm:REAL beds:INTEGER baths:INTEGER
+    beds_raw baths_raw floor finish_type year_built view_code:INTEGER governorate district area_name
+    district_id:INTEGER area_id:INTEGER area_parent_id:INTEGER location_slug location in_compound:INTEGER district_url
+    area_url advertiser_id:INTEGER advertiser_name card_advertiser has_paid_logo:INTEGER featured_type badges
+    photo_count:INTEGER photos image_url updated_at posted_date furnished lat:REAL lng:REAL payment_method:INTEGER
+    payment_method_label payment_duration:INTEGER category has_map:INTEGER parse_source card_text""")
+_EXT = _cols("""
+    section_slug address description_en status:INTEGER status_label reference_number is_featured:INTEGER
+    was_featured:INTEGER is_hold:INTEGER accepts_messages:INTEGER has_whatsapp:INTEGER video_url brochure meta_title
+    meta_description price_per_meter:REAL seller_type:INTEGER seller_active_listings:INTEGER seller_score:REAL
+    seller_logo_url seller_photo_url amenities_codes payment_plans_json translations_ar_title
+    translations_ar_description translations_ar_address property_view_label property_type_amenities_json""")
+_BLOB = _cols("card_html:BLOB raw_json:BLOB")
+_STATE = _cols("""source page:INTEGER first_seen last_seen first_seen_run:INTEGER last_seen_run:INTEGER
+    active:INTEGER missed_runs:INTEGER delisted_run:INTEGER flags""")
+_DEFAULTS = {"active": " DEFAULT 1", "missed_runs": " DEFAULT 0"}
+LISTING_COLS = [("id", "INTEGER PRIMARY KEY"),
+                *((c, t + _DEFAULTS.get(c, "")) for c, t in [*_CORE, *_EXT, *_BLOB, *_STATE])]
+CORE_PARSE_COLS = [c for c, _ in _CORE]
+EXT_PARSE_COLS = [c for c, _ in _EXT]
+PARSE_COLS = CORE_PARSE_COLS + EXT_PARSE_COLS
+BLOB_COLS = [c for c, _ in _BLOB]
 OTHER_TABLES: dict[str, list[tuple[str, str]]] = {
     "price_history": [("id", "INTEGER NOT NULL"), ("seen_at", "TEXT NOT NULL"), ("price_amount", "REAL"),
                       ("price_period", "TEXT"), ("price_monthly", "REAL"), ("run_id", "INTEGER")],
@@ -1732,48 +1297,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_pages ON pages(source, page);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_raw_pages ON raw_pages(source, page);
 CREATE INDEX IF NOT EXISTS idx_price_history_id ON price_history(id);
 CREATE INDEX IF NOT EXISTS idx_disagreements_run ON disagreements(run_id);
-CREATE INDEX IF NOT EXISTS idx_listings_active ON listings(active, detail_status);
+CREATE INDEX IF NOT EXISTS idx_listings_governorate ON listings(governorate);
 CREATE INDEX IF NOT EXISTS idx_listings_source_run ON listings(source, last_seen_run);
 """
 
-# columns rewritten on every sighting / reparse. Crawl-state and detail_* columns are never in this list.
-# The v3 columns are overwritten by every sighting; the v4 columns (NEW_COL_NAMES) are kept when a sighting has
-# nothing for them, and a row that has been enriched from a detail page keeps the detail values (see _upsert_sql).
-CORE_PARSE_COLS = [
-    "url", "slug", "title", "property_type", "property_type_raw", "property_type_title", "price_amount",
-    "price_period", "price_monthly", "daily_rate", "is_call_request", "currency", "area_sqm", "beds", "baths",
-    "beds_raw", "baths_raw", "floor", "finish_type", "year_built", "view_code", "district", "area_name",
-    "district_id", "area_id", "area_parent_id", "location_slug", "location", "in_compound", "district_url",
-    "area_url", "advertiser_id", "advertiser_name", "card_advertiser", "has_paid_logo", "featured_type", "badges",
-    "photo_count", "photos", "image_url", "updated_at", "posted_date", "furnished", "lat", "lng", "payment_method",
-    "payment_method_label", "payment_duration", "category", "has_map", "parse_source", "card_text",
-]
-PARSE_COLS = CORE_PARSE_COLS + NEW_COL_NAMES
-_BLOB_PARSE = ("card_html", "raw_json", "raw_aux_json")   # kept when the new sighting has none (card-only page keeps old raw_json)
-
-# v2 -> v3 explicit column renames (the v2 detail fields now live under detail_*)
-_V2_RENAMES = {
-    "listings": [("advertiser", "card_advertiser"), ("floor", "detail_floor"), ("view", "detail_view"),
-                 ("year_built", "detail_year_built"), ("finishing", "detail_finishing"),
-                 ("furnished", "detail_furnished"), ("seller_type", "detail_seller_type"),
-                 ("payment", "detail_payment"), ("lat", "detail_lat"), ("lng", "detail_lng"),
-                 ("full_title", "detail_full_title"), ("posted_date", "detail_posted_date"),
-                 ("updated_date", "detail_updated_date"), ("attrs_json", "detail_attrs_json")],
-    "price_history": [("price", "price_monthly")],
-}
-
-
 def _upsert_sql() -> str:
-    state = ["id", "source", "page", "first_seen", "last_seen", "first_seen_run", "last_seen_run", "active",
-             "missed_runs", "delisted_run"]
-    cols = ["id", *PARSE_COLS, *_BLOB_PARSE, *state[1:]]
+    cols = ["id", *PARSE_COLS, *BLOB_COLS, *(c for c, _ in _STATE if c != "flags")]
     sets = [f"{c}=excluded.{c}" for c in CORE_PARSE_COLS]
-    for c in NEW_COL_NAMES:
-        if c == "payload_kind":
-            sets.append("payload_kind=CASE WHEN payload_kind='detail' THEN 'detail' ELSE COALESCE(excluded.payload_kind,payload_kind) END")
-        else:   # enriched rows keep their detail values; other rows take the fresh sighting when it has one
-            sets.append(f"{c}=CASE WHEN payload_kind='detail' THEN COALESCE({c},excluded.{c}) ELSE COALESCE(excluded.{c},{c}) END")
-    sets += [f"{c}=COALESCE(excluded.{c},{c})" for c in _BLOB_PARSE]
+    sets += [f"{c}=COALESCE(excluded.{c},{c})" for c in EXT_PARSE_COLS]
+    sets += [f"{c}=COALESCE(excluded.{c},{c})" for c in BLOB_COLS]
     sets += ["source=excluded.source", "page=excluded.page", "last_seen=excluded.last_seen",
              "last_seen_run=excluded.last_seen_run", "first_seen_run=COALESCE(first_seen_run,excluded.first_seen_run)",
              "active=1", "missed_runs=0", "delisted_run=NULL"]
@@ -1782,10 +1314,6 @@ def _upsert_sql() -> str:
 
 
 UPSERT_LISTING = _upsert_sql()
-DETAIL_COLS = ["detail_full_title", "detail_posted_date", "detail_updated_date", "detail_area_sqm", "detail_beds",
-               "detail_baths", "detail_floor", "detail_view", "detail_year_built", "detail_finishing",
-               "detail_furnished", "detail_seller_type", "detail_payment", "detail_lat", "detail_lng",
-               "detail_attrs_json", "detail_reference", "detail_property_type", "detail_reception"]
 
 
 class DB:
@@ -1798,92 +1326,32 @@ class DB:
         self._init_schema()
         self.conn.commit()
 
-    # -- schema / migrations
-    def _tables(self) -> set[str]:
-        return {r["name"] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
+    # -- schema
     def _columns(self, table: str) -> set[str]:
         return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
 
-    def _backup(self, version: int) -> str:
-        self.conn.commit()
-        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        dest = f"{self.path}.bak-v{version}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        shutil.copy2(self.path, dest)
-        log.warning("database backed up to %s before migrating v%d -> v%d", dest, version, SCHEMA_VERSION)
-        return dest
-
-    def _add_missing_columns(self, name: str, cols: list[tuple[str, str]]) -> None:
-        have = self._columns(name)
-        for c, d in cols:
-            if c not in have:
-                d2 = d.replace("NOT NULL", "").replace("PRIMARY KEY", "").replace("AUTOINCREMENT", "").strip()
-                self.conn.execute(f"ALTER TABLE {name} ADD COLUMN {c} {d2 or 'TEXT'}")
-                log.info("migrated: added %s.%s", name, c)
-
-    def _migrate_2_to_3(self) -> None:
-        for table, renames in _V2_RENAMES.items():
-            if table not in self._tables():
-                continue
-            have = self._columns(table)
-            for old, new in renames:
-                if old in have and new not in have:
-                    self.conn.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
-        if "listings" in self._tables():
-            # v2 stored free text from the title here. It cannot be trusted; the payload slug replaces it.
-            self.conn.execute("UPDATE listings SET property_type=NULL WHERE property_type IS NOT NULL")
-            log.warning("v2 property_type values were cleared (they came from seller-written titles). "
-                        "Run a fresh `crawl` to fill them from the payload.")
-
-    def _migrate_3_to_4(self) -> None:
-        """v3 -> v4: the detail-page columns. Nothing existing is touched. The new columns are back-filled from the
-        payload objects already stored in raw_json (results pages carry many of the same fields)."""
-        if "listings" not in self._tables():
-            return
-        self._add_missing_columns("listings", LISTING_COLS)
-        sets = ", ".join(f"{c}=?" for c in NEW_COL_NAMES)
-        n = skipped = 0
-        for r in self.conn.execute("SELECT id, url, card_html, raw_json, raw_aux_json FROM listings "
-                                   "WHERE raw_json IS NOT NULL").fetchall():
-            try:
-                row = rebuild_from_stored(r)
-            except Exception as e:  # noqa: BLE001
-                skipped += 1
-                log.warning("v4 back-fill skipped listing %s: %s", r["id"], e)
-                continue
-            if row:
-                self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", [*[row.get(c) for c in NEW_COL_NAMES], r["id"]])
-                n += 1
-        log.info("migrated v3 -> v4: %d new columns, back-filled %d listing(s) from stored payloads%s",
-                 len(NEW_COL_NAMES), n, f" ({skipped} skipped)" if skipped else "")
-        log.warning("v4 also improves existing columns (coordinates from center_lat/center_lng, daily_rate and "
-                    "price_monthly from payment plans). Run `reparse` once (no network) to apply that to old rows.")
-
-    MIGRATIONS = {2: _migrate_2_to_3, 3: _migrate_3_to_4}   # key = version being migrated FROM
-
     def _init_schema(self) -> None:
-        tables = self._tables()
-        if "meta" in tables:
-            r = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            ver = int(r["value"]) if r else (2 if "listings" in tables else 0)
-        else:
-            ver = 2 if "listings" in tables else 0
-        if ver > SCHEMA_VERSION:
-            raise SystemExit(f"database schema v{ver} is newer than this script (v{SCHEMA_VERSION}). Update the script.")
-        if 0 < ver < SCHEMA_VERSION:
-            self._backup(ver)
-            v = ver
-            while v < SCHEMA_VERSION:
-                self.MIGRATIONS[v](self)
-                v += 1
-        all_tables = {"listings": LISTING_COLS, **OTHER_TABLES}
-        for name, cols in all_tables.items():
-            ddl = ", ".join(f"{c} {d}" for c, d in cols)
-            self.conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({ddl})")
-            self._add_missing_columns(name, cols)
+        tables = {r["name"] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() \
+            if "meta" in tables else None
+        version = int(row["value"]) if row else (2 if "listings" in tables else None)
+        if version is not None and version != SCHEMA_VERSION:
+            hint = "Update the script." if version > SCHEMA_VERSION else \
+                "Back it up, open it once with v6 (`status`) to migrate, then use this version."
+            raise UsageError(f"{self.path}: database schema v{version}, this script needs v{SCHEMA_VERSION}. {hint}")
+        for name, cols in {"listings": LISTING_COLS, **OTHER_TABLES}.items():
+            self.conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({', '.join(f'{c} {d}' for c, d in cols)})")
         self.conn.executescript(STATIC_INDEXES)
-        self.conn.execute("INSERT INTO meta(key,value) VALUES('schema_version',?) "
-                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(SCHEMA_VERSION),))
+        self.conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+
+    def v4_detail_ids(self) -> set[int]:
+        """Rows enriched by v4's removed detail pipeline. They cannot be rebuilt from results pages."""
+        have = self._columns("listings")
+        tests = [t for c, t in (("payload_kind", "payload_kind='detail'"), ("raw_aux_json", "raw_aux_json IS NOT NULL"))
+                 if c in have]
+        if not tests:
+            return set()
+        return {r[0] for r in self.conn.execute(f"SELECT id FROM listings WHERE {' OR '.join(tests)}")}
 
     def close(self):
         self.conn.commit()
@@ -1920,9 +1388,7 @@ class DB:
         """Resume the latest unfinished crawl cycle for `source`, or start a new snapshot cycle."""
         row = self.conn.execute("SELECT * FROM runs WHERE kind='crawl' AND source=? ORDER BY id DESC LIMIT 1",
                                 (source,)).fetchone()
-        if row and not row["complete"] and row["status"] != "finished_complete" and not fresh \
-                and not (row["status"] == "finished" and row["stopped_reason"] and "max-pages" not in row["stopped_reason"]
-                         and row["complete"] == 0 and row["ended_at"] and False):
+        if row and not row["complete"] and row["status"] != "finished_complete" and not fresh:
             self.conn.execute("UPDATE runs SET status='running', ended_at=NULL WHERE id=?", (row["id"],))
             self.conn.commit()
             return row["id"], True
@@ -1931,7 +1397,7 @@ class DB:
         return self.new_run("crawl", source), False
 
     def finalize_cycle(self, source: str, run_id: int, natural_end: bool, site_total: int | None, expected_pages: int | None,
-                       delist_after: int, allow_delist: bool) -> dict:
+                       delist_after: int, allow_delist: bool, repeat_end: bool = False) -> dict:
         seen = self.conn.execute("SELECT COUNT(*) FROM listings WHERE last_seen_run=?", (run_id,)).fetchone()[0]
         errors = self.conn.execute("SELECT COUNT(*) FROM pages WHERE source=? AND status='error'", (source,)).fetchone()[0]
         ok_pages = self.conn.execute("SELECT COUNT(*) FROM pages WHERE source=? AND status='ok'", (source,)).fetchone()[0]
@@ -1943,7 +1409,7 @@ class DB:
             reasons.append("cycle did not reach the natural end of results")
         if errors:
             reasons.append(f"{errors} page error(s)")
-        if expected_pages is not None and ok_pages < expected_pages:
+        if not repeat_end and expected_pages is not None and ok_pages < expected_pages:
             reasons.append(f"fetched {ok_pages} of {expected_pages} expected pages")
         if site_total and seen < MIN_SITE_COVERAGE * site_total:
             reasons.append(f"saw {seen} of {site_total} ({100 * seen / site_total:.1f}%), need >= {MIN_SITE_COVERAGE:.0%}")
@@ -1991,16 +1457,10 @@ class DB:
         ts = now_iso()
         new = 0
         for r in rows:
-            prev = self.conn.execute("SELECT id, raw_json, raw_aux_json FROM listings WHERE id=?", (r["id"],)).fetchone()
-            if prev is None:
+            if self.conn.execute("SELECT 1 FROM listings WHERE id=?", (r["id"],)).fetchone() is None:
                 new += 1
             self.record_price(r, ts, run_id)
-            d = {c: r.get(c) for c in ["id", *PARSE_COLS, *_BLOB_PARSE]}
-            if prev is not None and prev["raw_aux_json"] and r.get("payload_kind") == "list" and r.get("raw_json"):
-                aux = unzjson(prev["raw_aux_json"]) or {}
-                if aux.get("kind") == "detail":   # a detail-primary row met by a results page: its payload becomes the enrichment
-                    d["raw_aux_json"] = zjson({"ld": aux.get("ld"), "crumbs": aux.get("crumbs"),
-                                               "detail_listing": unzjson(prev["raw_json"])})
+            d = {c: r.get(c) for c in ["id", *PARSE_COLS, *BLOB_COLS]}
             d.update(source=source, page=page, first_seen=ts, last_seen=ts, first_seen_run=run_id, last_seen_run=run_id,
                      active=1, missed_runs=0, delisted_run=None)
             self.conn.execute(UPSERT_LISTING, d)
@@ -2011,44 +1471,10 @@ class DB:
                               (run_id, lid, f, str(pv), str(cv)))
         return new
 
-    def update_parse_cols(self, r: dict, blobs: bool = False) -> None:
-        blob_cols = list(_BLOB_PARSE) if blobs else []   # a sighting without a blob never erases the stored one
-        sets = ", ".join([f"{c}=?" for c in PARSE_COLS] + [f"{c}=COALESCE(?,{c})" for c in blob_cols])
-        self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", [*[r.get(c) for c in PARSE_COLS + blob_cols], r["id"]])
-
-    def pending_detail_ids(self, limit: int | None, retry_errors: bool, redo: bool, fields: list[str] | None) -> list[tuple[int, str]]:
-        if redo:
-            cond = "active=1"
-        elif retry_errors:
-            cond = "active=1 AND (detail_status IS NULL OR detail_status='error')"
-        else:
-            cond = "active=1 AND detail_status IS NULL"
-        miss = {"posted_date": "posted_date IS NULL", "furnished": "furnished IS NULL",
-                "coords": "lat IS NULL", "payment": "payment_method_label IS NULL AND payment_method IS NULL",
-                "jsonld": "date_posted_iso IS NULL OR images_jsonld IS NULL",
-                "amenities": "amenities_codes IS NULL", "plans": "payment_plans_json IS NULL",
-                "translations": "translations_ar_title IS NULL AND translations_ar_description IS NULL"}
-        if fields:
-            cond += " AND (" + " OR ".join(miss[f] for f in fields) + ")"
-        sql = f"SELECT id,url FROM listings WHERE {cond} ORDER BY id DESC"
-        if limit:
-            sql += f" LIMIT {int(limit)}"
-        return [(r["id"], r["url"]) for r in self.conn.execute(sql)]
-
-    def mark_detail(self, lid: int, status: str, deactivate_run: int | None = None):
-        self.conn.execute("UPDATE listings SET detail_status=?, detail_fetched_at=? WHERE id=?", (status, now_iso(), lid))
-        if deactivate_run is not None:
-            self.conn.execute("UPDATE listings SET active=0, delisted_run=? WHERE id=? AND active=1", (deactivate_run, lid))
-
-    def save_detail(self, lid: int, d: dict):
-        sets = ["detail_status='ok'", "detail_fetched_at=?", "detail_text=?"]
-        vals: list = [now_iso(), zlib.compress((d.get("detail_text") or "").encode("utf-8"), 6)]
-        for col in DETAIL_COLS:
-            if col in d and d[col] is not None:
-                sets.append(f"{col}=?")
-                vals.append(d[col])
-        vals.append(lid)
-        self.conn.execute(f"UPDATE listings SET {', '.join(sets)} WHERE id=?", vals)
+    def update_parse_cols(self, r: dict) -> None:
+        """Offline rewrite of one row's parsed columns."""
+        sets = ", ".join(f"{c}=?" for c in PARSE_COLS)
+        self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", [*[r.get(c) for c in PARSE_COLS], r["id"]])
 
     def record_price(self, r: dict, ts: str, run_id: int | None) -> None:
         if r.get("price_amount") is None:
@@ -2060,77 +1486,28 @@ class DB:
                               "VALUES(?,?,?,?,?,?)", (r["id"], ts, r["price_amount"], r["price_period"],
                                                       r["price_monthly"], run_id))
 
-    def merge_detail_record(self, lid: int, det_row: dict, aux: dict, prefer_detail: bool = False) -> bool:
-        """Fold a detail-page row into the EXISTING row of the same listing (never a second row). Old columns are only
-        filled where NULL (or refreshed with prefer_detail); v4 columns take the detail value. The detail payload,
-        JSON-LD and breadcrumbs are kept in raw_aux_json so `reparse` can redo the merge offline."""
-        cur = self.conn.execute(f"SELECT {','.join(PARSE_COLS)}, raw_aux_json FROM listings WHERE id=?", (lid,)).fetchone()
-        if cur is None:
-            return False
-        merged = merge_rows({c: cur[c] for c in PARSE_COLS}, det_row, prefer_detail)
-        self.update_parse_cols({**merged, "id": lid})
-        new_aux = {**(unzjson(cur["raw_aux_json"]) or {}), **aux}
-        self.conn.execute("UPDATE listings SET raw_aux_json=? WHERE id=?", (zjson(scrub_payload(new_aux)), lid))
-        return True
-
-    def enrich_from_detail(self, det_row: dict, pp: PageParse, run_id: int | None, prefer_detail: bool = False) -> bool:
-        """Detail page of a listing that is already in the DB. run_id is given when the page was crawled as a source
-        (counts as a sighting); the `details` pass passes None and leaves the crawl state alone."""
-        lid = det_row["id"]
-        aux = {"ld": pp.detail_ld, "crumbs": pp.crumbs, "detail_listing": pp.payload.listings[0]}
-        if prefer_detail:
-            aux["prefer_detail"] = True
-        if not self.merge_detail_record(lid, det_row, aux, prefer_detail):
-            return False
-        if run_id is not None:
-            ts = now_iso()
-            self.record_price(det_row, ts, run_id)
-            self.conn.execute("UPDATE listings SET last_seen=?, last_seen_run=?, active=1, missed_runs=0, delisted_run=NULL "
-                              "WHERE id=?", (ts, run_id, lid))
-            self.conn.execute("DELETE FROM disagreements WHERE run_id=? AND id=?", (run_id, lid))
-            for _, f, pv, cv in pp.disagreements:
-                self.conn.execute("INSERT INTO disagreements(run_id,id,field,payload_value,card_value) VALUES(?,?,?,?,?)",
-                                  (run_id, lid, f, str(pv), str(cv)))
-        return True
 
     def stats(self) -> dict:
         q = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
+        count = lambda where: q(f"SELECT COUNT(*) FROM listings WHERE {where}")  # noqa: E731
+        residential = f"property_type IN ({','.join(repr(t) for t in sorted(RESIDENTIAL_TYPES))})"
         return {
-            "listings": q("SELECT COUNT(*) FROM listings"),
-            "active": q("SELECT COUNT(*) FROM listings WHERE active=1"),
-            "delisted": q("SELECT COUNT(*) FROM listings WHERE active=0"),
-            "with_price": q("SELECT COUNT(*) FROM listings WHERE price_monthly IS NOT NULL"),
-            "with_area": q("SELECT COUNT(*) FROM listings WHERE area_sqm IS NOT NULL"),
-            "with_type": q("SELECT COUNT(*) FROM listings WHERE property_type IS NOT NULL"),
-            "with_location": q("SELECT COUNT(*) FROM listings WHERE location IS NOT NULL"),
-            "with_title": q("SELECT COUNT(*) FROM listings WHERE title IS NOT NULL"),
-            "with_photo_count": q("SELECT COUNT(*) FROM listings WHERE photo_count IS NOT NULL"),
-            "with_advertiser_name": q("SELECT COUNT(*) FROM listings WHERE advertiser_name IS NOT NULL"),
-            "residential": q("SELECT COUNT(*) FROM listings WHERE property_type IN (%s)" % ",".join("?" * 0) if False else
-                             "SELECT COUNT(*) FROM listings WHERE " + " OR ".join(f"property_type='{t}'" for t in sorted(RESIDENTIAL_TYPES))),
-            "residential_with_beds": q("SELECT COUNT(*) FROM listings WHERE beds IS NOT NULL"),
-            "residential_with_baths": q("SELECT COUNT(*) FROM listings WHERE baths IS NOT NULL"),
-            "card_only_rows": q("SELECT COUNT(*) FROM listings WHERE parse_source='card'"),
-            "detail_ok": q("SELECT COUNT(*) FROM listings WHERE detail_status='ok'"),
-            "detail_gone": q("SELECT COUNT(*) FROM listings WHERE detail_status='gone'"),
-            "detail_error": q("SELECT COUNT(*) FROM listings WHERE detail_status='error'"),
-            "detail_pending": q("SELECT COUNT(*) FROM listings WHERE active=1 AND detail_status IS NULL"),
-            "pages_ok": q("SELECT COUNT(*) FROM pages WHERE status='ok'"),
-            "pages_error": q("SELECT COUNT(*) FROM pages WHERE status='error'"),
-            "raw_pages": q("SELECT COUNT(*) FROM raw_pages"),
+            "listings": count("1"), "active": count("active=1"), "delisted": count("active=0"),
+            "with_price": count("price_monthly IS NOT NULL"), "with_area": count("area_sqm IS NOT NULL"),
+            "with_type": count("property_type IS NOT NULL"), "with_governorate": count("governorate IS NOT NULL"),
+            "residential": count(residential), "residential_with_beds": count(f"{residential} AND beds IS NOT NULL"),
+            "card_only_rows": count("parse_source='card'"),
             "price_changes": q("SELECT COUNT(*) FROM (SELECT id FROM price_history GROUP BY id HAVING COUNT(*)>1)"),
-            "detail_payload_rows": q("SELECT COUNT(*) FROM listings WHERE payload_kind='detail'"),
-            "with_amenities": q("SELECT COUNT(*) FROM listings WHERE amenities_codes IS NOT NULL"),
-            "with_date_posted_iso": q("SELECT COUNT(*) FROM listings WHERE date_posted_iso IS NOT NULL"),
-            "with_payment_plans": q("SELECT COUNT(*) FROM listings WHERE payment_plans_json IS NOT NULL"),
         }
+
+    def governorate_counts(self) -> list[tuple[str, int, int]]:
+        """(governorate, rows, active rows), largest first."""
+        return [(r[0], r[1], r[2]) for r in self.conn.execute(
+            "SELECT COALESCE(governorate,'(none)'), COUNT(*) n, COALESCE(SUM(active=1),0) FROM listings "
+            "GROUP BY 1 ORDER BY n DESC, 1")]
 
 
 # --------------------------------------------------------------------------- validation
-def _json_nonempty(v) -> bool:
-    return bool(v) and v not in ("[]", "null", "{}")
-
-
 def compute_flags(rows: list[dict]) -> dict[int, list[str]]:
     """Data-quality flags per listing id. Pure function over dict rows (see load_rows)."""
     flags: dict[int, list[str]] = {r["id"]: [] for r in rows}
@@ -2152,28 +1529,15 @@ def compute_flags(rows: list[dict]) -> dict[int, list[str]]:
                           "year": "yearly_price"}[p])
         if r.get("property_type") is None:
             f.append("unknown_property_type" if r.get("property_type_raw") else "no_property_type")
-        ca, da = r.get("area_sqm"), r.get("detail_area_sqm")
-        if ca is None and da is None:
+        if r.get("area_sqm") is None:
             f.append("no_area")
-        elif ca and da and abs(da - ca) / ca > 0.10:
-            f.append("area_mismatch")
-        if not _json_nonempty(r.get("amenities_codes")):
-            f.append("no_amenities")
-        if r.get("translations_ar_title") is None and r.get("translations_ar_description") is None:
-            f.append("no_translations_ar")
-        if r.get("seller_score") is None:
-            f.append("no_seller_score")
-        if not _json_nonempty(r.get("payment_plans_json")):
-            f.append("no_payment_plans")
-        if r.get("date_posted_iso") is None and r.get("posted_date") is None and r.get("detail_posted_date") is None:
-            f.append("no_date_posted")
-        if r.get("reference_number") is None and r.get("detail_reference") is None:
-            f.append("no_reference_number")
+        if r.get("governorate") is None:
+            f.append("no_governorate")
     groups: dict = defaultdict(list)
     for r in rows:
-        area = r.get("area_sqm") or r.get("detail_area_sqm")
-        if r.get("price_monthly") and area:
-            groups[r.get("property_type")].append((r["id"], math.log(r["price_monthly"] / area)))
+        area = r.get("area_sqm")
+        if r.get("price_monthly") and area:   # price levels differ by region, so outliers are judged within one
+            groups[(r.get("governorate"), r.get("property_type"))].append((r["id"], math.log(r["price_monthly"] / area)))
     for items in groups.values():
         if len(items) < 30:
             continue
@@ -2220,18 +1584,29 @@ def flag_counts(flags: dict[int, list[str]]) -> dict[str, int]:
     return dict(sorted(c.items(), key=lambda kv: -kv[1]))
 
 
-COVERAGE_FIELDS = ("price_monthly", "area_sqm", "beds", "baths", "floor", "finish_type", "advertiser_name", "photo_count",
-                   "date_posted_iso", "amenities_codes")
+COVERAGE_FIELDS = ("price_monthly", "area_sqm", "beds", "baths", "floor", "finish_type", "advertiser_name", "photo_count")
+
+
+def _pct(rows: list[dict], field_: str) -> float:
+    return round(100 * sum(r.get(field_) is not None for r in rows) / len(rows), 1)
+
+
+def _grouped(rows: list[dict], key: str) -> list[tuple[str, list[dict]]]:
+    by: dict = defaultdict(list)
+    for r in rows:
+        by[r.get(key) or "(none)"].append(r)
+    return sorted(by.items(), key=lambda kv: (-len(kv[1]), kv[0]))
 
 
 def coverage_by_type(rows: list[dict]) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    by: dict = defaultdict(list)
-    for r in rows:
-        by[r.get("property_type") or "(none)"].append(r)
-    for t, rs in sorted(by.items(), key=lambda kv: -len(kv[1])):
-        out[t] = {"n": len(rs), **{f: round(100 * sum(r.get(f) is not None for r in rs) / len(rs), 1) for f in COVERAGE_FIELDS}}
-    return out
+    return {t: {"n": len(rs), **{f: _pct(rs, f) for f in COVERAGE_FIELDS}}
+            for t, rs in _grouped(rows, "property_type")}
+
+
+def coverage_by_governorate(rows: list[dict]) -> dict[str, dict]:
+    return {g_: {"n": len(rs), "price": _pct(rs, "price_monthly"), "area": _pct(rs, "area_sqm"),
+                 "type": _pct(rs, "property_type")}
+            for g_, rs in _grouped(rows, "governorate")}
 
 
 # --------------------------------------------------------------------------- networking
@@ -2241,6 +1616,290 @@ class Fetched:
     text: str
     url: str
     retry_after: float | None = None
+    headers: dict = field(default_factory=dict)      # lower-cased names
+    challenge_seen: bool = False                     # Chromium met a JavaScript challenge on the way
+
+
+def need(module: str, package: str):
+    try:
+        return importlib.import_module(module)
+    except ImportError as e:
+        raise MissingDependency(f"the selected transport needs: {sys.executable} -m pip install {package}  ({e})") from e
+
+
+def _retry_after(headers) -> float | None:
+    try:
+        v = float(headers.get("retry-after") or "")
+    except ValueError:
+        return None
+    return v if math.isfinite(v) and v >= 0 else None
+
+
+def is_js_challenge(status: int, headers) -> bool:
+    """A challenge that a browser running the page's JavaScript is expected to clear on its own."""
+    waf = headers.get("x-amzn-waf-action")
+    if waf == "captcha":
+        return False
+    return status == 202 or waf == "challenge" or headers.get("cf-mitigated") == "challenge"
+
+
+def challenge_kind(r: Fetched) -> str | None:
+    if r.headers.get("x-amzn-waf-action") == "captcha":
+        return "captcha"
+    if is_js_challenge(r.status, r.headers):
+        return "js-challenge"
+    if r.status in (200, 403, 405, 429, 503) and looks_like_challenge(r.text):
+        return "interstitial"
+    return None
+
+
+def check_url(url: str) -> None:
+    p = urlparse(url)
+    if p.scheme != "https" or p.netloc != HOST:
+        raise RobotsDisallowed(f"refusing URL outside https://{HOST}: {url}")
+
+
+async def _follow(request, url: str, guard) -> Fetched:
+    """Manual redirects, so every hop is checked before it is requested."""
+    for _ in range(6):
+        r = await request(url)
+        location = r.headers.get("location")
+        if r.status not in (301, 302, 303, 307, 308) or not location:
+            return r
+        url = urljoin(url, location)
+        guard(url)
+    raise TransportFailure(f"too many redirects: {url}")
+
+
+def _fetched(status: int, text: str, url, headers, challenged: bool = False) -> Fetched:
+    headers = {k.lower(): v for k, v in headers.items()}
+    return Fetched(status, text, str(url), _retry_after(headers), headers, challenged)
+
+
+class Fetcher:
+    """One transport, chosen explicitly. curl: curl_cffi with a browser's TLS / HTTP2 fingerprint, no JavaScript.
+    playwright: plain headless Chromium, no stealth, returns the server's document body. httpx: plain client."""
+
+    def __init__(self, args, transport: Literal["curl", "playwright", "httpx"]):
+        self.args, self.transport = args, transport
+        self._pw = self._browser = self._ctx = self._client = None
+        self._guard = check_url
+        self._solving = False
+        self._refused: str | None = None
+        if transport == "curl":
+            requests = need("curl_cffi.requests", "curl_cffi")
+            headers = {"Accept-Language": "en-US,en;q=0.9,ar;q=0.8"}
+            if args.user_agent:
+                headers["User-Agent"] = args.user_agent
+            kw = dict(impersonate=args.impersonate, timeout=args.timeout, headers=headers)
+            if args.proxy:
+                kw["proxies"] = {"http": args.proxy, "https": args.proxy}
+            self._client = requests.AsyncSession(**kw)
+        elif transport == "httpx":
+            self._httpx = need("httpx", '"httpx[http2]"')
+            need("h2", '"httpx[http2]"')
+            kw = dict(headers={"User-Agent": args.user_agent or HTTPX_UA,
+                               "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                               "Accept-Language": "en-US,en;q=0.9,ar;q=0.8", "Upgrade-Insecure-Requests": "1"},
+                      timeout=self._httpx.Timeout(args.timeout, connect=15.0), follow_redirects=False, http2=True)
+            if args.proxy:
+                kw["proxy"] = args.proxy
+            self._client = self._httpx.AsyncClient(**kw)
+        else:
+            self.api = need("playwright.async_api", "playwright   (then: playwright install chromium)")
+
+    async def get(self, url: str, guard) -> Fetched:
+        if self.transport == "playwright":
+            return await self._playwright_request(url, guard)
+        return await _follow(self._curl_request if self.transport == "curl" else self._httpx_request, url, guard)
+
+    async def close(self):
+        if self.transport == "curl":
+            await self._client.close()
+        elif self.transport == "httpx":
+            await self._client.aclose()
+        else:
+            await self._stop_browser()
+
+    # -- curl / httpx
+    async def _curl_request(self, url: str) -> Fetched:
+        try:
+            r = await self._client.get(url, allow_redirects=False)
+        except Exception as e:  # noqa: BLE001  (curl_cffi's exception classes differ between versions)
+            if "impersonat" in f"{type(e).__name__} {e}".lower():
+                raise UsageError(f"--impersonate {self.args.impersonate!r} is not supported by the installed curl_cffi: {e}") from e
+            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+        return _fetched(r.status_code, r.text, r.url, r.headers)
+
+    async def _httpx_request(self, url: str) -> Fetched:
+        try:
+            r = await self._client.get(url)
+        except self._httpx.HTTPError as e:
+            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+        return _fetched(r.status_code, r.text, r.url, r.headers)
+
+    # -- playwright
+    async def _start(self):
+        if self._ctx is not None:
+            return
+        try:
+            self._pw = await self.api.async_playwright().start()
+            kw = dict(headless=True, handle_sigint=False, handle_sigterm=False, handle_sighup=False)
+            if self.args.proxy:
+                kw["proxy"] = {"server": self.args.proxy}
+            self._browser = await self._pw.chromium.launch(**kw)
+        except self.api.Error as e:
+            await self._stop_browser()
+            raise MissingDependency(f"Chromium did not start (run: playwright install chromium): {e}") from e
+        opts = {"locale": "en-US"}
+        if self.args.user_agent:
+            opts["user_agent"] = self.args.user_agent
+        self._ctx = await self._browser.new_context(**opts)
+        await self._ctx.route("**/*", self._route)
+
+    def _permitted(self, url: str) -> bool:
+        try:
+            self._guard(url)
+        except RobotsDisallowed:
+            return False
+        return True
+
+    async def _route(self, route):
+        req = route.request
+        host = urlparse(req.url).hostname or ""
+        if req.is_navigation_request() and req.frame.parent_frame is None:
+            ok = self._permitted(req.url)
+            if not ok:
+                self._refused = req.url
+        else:   # subresources: nothing, unless a challenge needs its own scripts
+            vendor = host == "challenges.cloudflare.com" or host.endswith(".awswaf.com")
+            ok = (self._solving and req.resource_type in ("document", "script", "stylesheet", "xhr", "fetch")
+                  and (vendor or (host == HOST and self._permitted(req.url))))
+        if ok:
+            await route.continue_()
+        else:
+            await route.abort()
+
+    async def _playwright_request(self, url: str, guard) -> Fetched:
+        await self._start()
+        self._guard, self._solving, self._refused = guard, False, None
+        page, docs, challenged = None, [], False
+        try:
+            page = await self._ctx.new_page()
+
+            def on_response(r):
+                nonlocal challenged
+                if r.request.is_navigation_request() and r.frame == page.main_frame and not 300 <= r.status < 400:
+                    docs.append(r)
+                    self._solving = is_js_challenge(r.status, r.headers)
+                    challenged = challenged or self._solving
+
+            page.on("response", on_response)
+            await page.goto(url, wait_until="domcontentloaded", timeout=int(self.args.timeout * 1000))
+            deadline = time.monotonic() + self.args.challenge_wait
+            while self._solving and time.monotonic() < deadline:    # a cleared challenge reloads the page itself
+                await page.wait_for_timeout(500)
+            if self._refused:
+                raise RobotsDisallowed(f"the page tried to navigate to a disallowed URL: {self._refused}")
+            if not docs:
+                raise TransportFailure("no document response")
+            last = docs[-1]
+            req = last.request
+            while req is not None:                                  # every redirect hop
+                guard(req.url)
+                req = req.redirected_from
+            try:
+                text = await last.text()
+            except self.api.Error:
+                if last.status == 200:
+                    raise
+                text = ""                                           # error responses may carry no readable body
+            return _fetched(last.status, text, last.url, last.headers, challenged)
+        except self.api.Error as e:
+            if self._refused:
+                raise RobotsDisallowed(f"the page tried to navigate to a disallowed URL: {self._refused}") from e
+            if self._browser is not None and not self._browser.is_connected():
+                await self._stop_browser()                          # crashed: relaunch on the next attempt
+            raise TransportFailure(f"{type(e).__name__}: {(str(e).splitlines() or [''])[0]}") from e
+        finally:
+            self._solving = False
+            if page is not None:
+                with contextlib.suppress(Exception):
+                    await page.close()
+
+    async def _stop_browser(self):
+        for obj, method in ((self._browser, "close"), (self._pw, "stop")):
+            if obj is not None:
+                with contextlib.suppress(Exception):
+                    await getattr(obj, method)()
+        self._pw = self._browser = self._ctx = None
+
+
+TRANSPORTS = ("curl", "playwright", "httpx")
+
+
+async def diagnose_transports(args) -> int:
+    """Minimal repro of the block: per transport, one robots.txt request and one results-page request.
+    robots.txt alone is not enough: a site can serve it and still challenge the pages."""
+    targets = [("robots.txt", f"https://{HOST}/robots.txt"), ("results page", (args.url or [DEFAULT_URL])[0])]
+    ok: dict[str, bool] = {}
+    seen: dict[str, Fetched] = {}
+    untested: list[str] = []
+    for name in ("httpx", "curl", "playwright"):
+        results = []
+        for label, url in targets:
+            print(f"\n=== {name}  GET {url}   ({label})")
+            fetcher = None
+            try:
+                fetcher = Fetcher(args, name)
+                r = await fetcher.get(url, check_url)
+            except (MissingDependency, TransportFailure) as e:
+                print(f"  NOT TESTED: {e}")
+                untested.append(name)
+                break
+            finally:
+                if fetcher is not None:
+                    await fetcher.close()
+            kind = challenge_kind(r)
+            good = (r.status == 404 or (r.status == 200 and kind is None and "user-agent" in r.text.lower())) \
+                if label == "robots.txt" else (r.status == 200 and kind is None)
+            results.append(good)
+            if not good or label != "robots.txt":
+                seen[name] = r
+            else:
+                seen.setdefault(name, r)
+            print(f"  HTTP {r.status}  chars={len(r.text)}  challenge={kind}  js_challenge_met={r.challenge_seen}")
+            for h in ("server", "via", "content-type", "x-amzn-waf-action", "x-amz-cf-id", "cf-ray", "cf-mitigated",
+                      "x-datadome", "x-iinfo", "retry-after"):
+                if h in r.headers:
+                    print(f"  {h}: {r.headers[h][:120]}")
+            print(f"  body: {squash(r.text[:300])[:200]!r}")
+            await asyncio.sleep(max(3.0, 1.0 / args.rps))
+        else:
+            ok[name] = all(results)
+            continue
+        ok[name] = False
+
+    print("\n=== VERDICT")
+    if ok.get("httpx"):
+        print("plain httpx is accepted right now: the 403 was temporary or tied to the address you used then.")
+    elif ok.get("curl"):
+        print("httpx is refused, curl_cffi is accepted: the filter judges the client fingerprint (TLS / HTTP2 / headers)."
+              "\nKeep the default --fetcher curl.")
+    elif ok.get("playwright"):
+        how = "after a JavaScript challenge" if seen["playwright"].challenge_seen else "without a visible challenge"
+        print(f"only Chromium is accepted ({how}): use --fetcher playwright.")
+    elif any(challenge_kind(r) == "captcha" for r in seen.values()):
+        print("the site demands a CAPTCHA. This tool does not solve them; stop and ask Aqarmap for access or a feed.")
+    elif any(r.status == 202 or challenge_kind(r) == "js-challenge" for r in seen.values()):
+        print("robots.txt may load, but results pages are met with a JavaScript challenge that no tested transport clears.\n"
+              "This tool does not defeat challenges. Wait and retry later at a lower --rps, or ask Aqarmap for a data feed.")
+    else:
+        print("no tested transport was accepted. This is more than a TLS fingerprint check (address reputation, region "
+              "or headless detection).\nThis tool goes no further: ask Aqarmap for permission or a data feed.")
+    if untested:
+        print("not tested: " + ", ".join(untested) + " (the verdict is partial)")
+    return EXIT_OK if any(ok.values()) else EXIT_BLOCKED
 
 
 class RateLimiter:
@@ -2257,12 +1916,13 @@ class RateLimiter:
         self.base = max(self.base, seconds)
         self.interval = max(self.interval, self.base)
         self.max_interval = max(self.max_interval, self.base * 16)
+        self._next = max(self._next, time.monotonic() + self.base)    # also space the request after robots.txt
 
     async def wait(self):
         async with self._lock:
             now = time.monotonic()
             start = max(now, self._next)
-            self._next = start + self.interval * random.uniform(0.85, 1.35)
+            self._next = start + self.interval * random.uniform(1.0, 1.35)
         if start > now:
             await asyncio.sleep(start - now)
 
@@ -2273,95 +1933,14 @@ class RateLimiter:
         self.interval = max(self.base, self.interval * 0.95)
 
 
-class HttpxFetcher:
-    def __init__(self, args):
-        kw = dict(
-            headers={
-                "User-Agent": args.user_agent,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
-                "Upgrade-Insecure-Requests": "1",
-            },
-            timeout=httpx.Timeout(args.timeout, connect=15.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=args.concurrency + 2, max_keepalive_connections=args.concurrency + 2),
-        )
-        if args.proxy:
-            kw["proxy"] = args.proxy
-        try:
-            import h2  # noqa: F401
-            kw["http2"] = True
-        except ImportError:
-            pass
-        self.client = httpx.AsyncClient(**kw)
-
-    async def get(self, url: str) -> Fetched:
-        try:
-            r = await self.client.get(url)
-        except httpx.TransportError as e:
-            raise TransportFailure(f"{type(e).__name__}: {e}") from e
-        ra = None
-        h = r.headers.get("retry-after")
-        if h:
-            try:
-                ra = float(h)
-            except ValueError:
-                ra = None
-        return Fetched(r.status_code, r.text, str(r.url), ra)
-
-    async def close(self):
-        await self.client.aclose()
-
-
-class PlaywrightFetcher:
-    """Optional fallback for plain-HTTP failures that are NOT bot protection (e.g. a JS-only layout).
-    Never exercised against the real site or a mock. Not a block workaround; see README."""
-
-    def __init__(self, args):
-        self.args = args
-        self._pw = self._browser = self._ctx = None
-
-    async def _start(self):
-        if self._ctx is not None:
-            return
-        try:
-            from playwright.async_api import async_playwright
-        except ImportError as e:
-            raise SystemExit("Playwright not installed: pip install playwright && playwright install chromium") from e
-        self._pw = await async_playwright().start()
-        self._browser = await self._pw.chromium.launch(headless=True)
-        opts = {"user_agent": self.args.user_agent, "locale": "en-US"}
-        if self.args.proxy:
-            opts["proxy"] = {"server": self.args.proxy}
-        self._ctx = await self._browser.new_context(**opts)
-
-    async def get(self, url: str) -> Fetched:
-        await self._start()
-        page = await self._ctx.new_page()
-        try:
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=int(self.args.timeout * 1000))
-            await page.wait_for_timeout(1200)
-            return Fetched(resp.status if resp else 0, await page.content(), page.url)
-        except Exception as e:  # noqa: BLE001
-            raise TransportFailure(f"{type(e).__name__}: {e}") from e
-        finally:
-            await page.close()
-
-    async def close(self):
-        if self._browser:
-            await self._browser.close()
-        if self._pw:
-            await self._pw.stop()
-
-
 class Engine:
     def __init__(self, args, db: DB):
         self.args = args
         self.db = db
-        self.fetcher = PlaywrightFetcher(args) if args.fetcher == "playwright" else HttpxFetcher(args)
+        self.fetcher = Fetcher(args, args.fetcher)
+        self.robots: RobotsRules | None = None
         self.limiter = RateLimiter(args.rps)
         self.consec_blocks = 0
-        self.stop = False
         self.metrics: Counter = Counter()
 
     async def close(self):
@@ -2375,13 +1954,28 @@ class Engine:
         log.warning("retry %d/%d in %.1fs: %s  (%s)", attempt + 1, self.args.max_retries, delay, why, url)
         await asyncio.sleep(delay)
 
+    def guard(self, url: str) -> None:
+        """Applied to every request and redirect hop."""
+        check_url(url)
+        if self.robots and urlparse(url).path != "/robots.txt" and not self.robots.allowed(url):
+            raise RobotsDisallowed(f"robots.txt disallows {url}")
+
+    def _save_sample(self, name: str, text: str) -> None:
+        if text:
+            with contextlib.suppress(OSError):
+                d = Path(self.args.samples_dir)
+                d.mkdir(parents=True, exist_ok=True)
+                (d / name).write_text(scrub_phones(text), encoding="utf-8")
+                log.info("saved %s", d / name)
+
     async def fetch(self, url: str) -> Fetched:
+        self.guard(url)
         last = "n/a"
         for attempt in range(self.args.max_retries + 1):
             await self.limiter.wait()
             self.metrics["requests"] += 1
             try:
-                r = await self.fetcher.get(url)
+                r = await self.fetcher.get(url, self.guard)
             except (TransportFailure, asyncio.TimeoutError) as e:
                 last = str(e) or type(e).__name__
                 self.metrics["transport_errors"] += 1
@@ -2390,15 +1984,18 @@ class Engine:
                     await self._backoff(attempt, None, last, url)
                 continue
             self.metrics[f"http_{r.status}"] += 1
-            blocked = r.status in (401, 403) or (r.status in (200, 429, 503) and looks_like_challenge(r.text))
-            if blocked:
+            kind = challenge_kind(r)
+            if kind is not None or r.status in (401, 403):
                 self.consec_blocks += 1
                 self.metrics["blocks"] += 1
                 self.limiter.penalize()
-                last = f"blocked (HTTP {r.status})"
-                if self.consec_blocks >= self.args.block_limit:
-                    raise BlockedError(
-                        f"{self.consec_blocks} consecutive blocked responses (last: HTTP {r.status}) at {url}")
+                last = f"blocked (HTTP {r.status}{', ' + kind if kind else ''}, --fetcher {self.args.fetcher})"
+                if kind == "captcha" or self.consec_blocks >= self.args.block_limit:
+                    self._save_sample("blocked.html", r.text)
+                    hint = ""
+                    if kind == "js-challenge" and self.args.fetcher != "playwright":
+                        hint = " This transport runs no JavaScript: use --fetcher playwright."
+                    raise BlockedError(f"{self.consec_blocks} consecutive blocked response(s), {last} at {url}.{hint}")
                 if attempt < self.args.max_retries:
                     await self._backoff(attempt, r.retry_after, last, url, base=self.args.backoff_base * 5)
                 continue
@@ -2415,15 +2012,18 @@ class Engine:
         raise FetchError(f"{url}: gave up after {self.args.max_retries + 1} attempts ({last})")
 
     async def ensure_robots(self, urls: list[str]) -> None:
-        origin = "{0.scheme}://{0.netloc}".format(urlparse(urls[0]))
-        r = await self.fetch(origin + "/robots.txt")
+        for u in urls:
+            check_url(u)
+        robots_url = f"https://{HOST}/robots.txt"
+        try:
+            r = await self.fetch(robots_url)
+        except FetchError as e:
+            raise RobotsDisallowed(f"robots.txt unreadable, failing closed: {e}") from e
         if r.status == 404:
             log.info("robots.txt: none (404), nothing to enforce")
             return
-        if r.status != 200 or "<html" in r.text[:500].lower():
-            log.warning("robots.txt could not be read (HTTP %s). Check %s/robots.txt manually before a full run.",
-                        r.status, origin)
-            return
+        if r.status != 200 or not re.search(r"(?im)^\ufeff?\s*user-agent\s*:", r.text):
+            raise RobotsDisallowed(f"robots.txt unreadable (HTTP {r.status}), failing closed: {robots_url}")
         rules = RobotsRules(r.text)
         if rules.crawl_delay:
             log.info("robots.txt Crawl-delay: %.1fs, honouring it", rules.crawl_delay)
@@ -2433,102 +2033,38 @@ class Engine:
             log.error("robots.txt disallows:\n  %s", "\n  ".join(bad))
             log.error("Applicable rules:\n  %s", "\n  ".join(rules.raw) or "(none)")
             raise RobotsDisallowed("robots.txt forbids the requested URLs; not crawling.")
+        self.robots = rules
         log.info("robots.txt OK for %d checked URL(s) (%d rule lines applied)", len(urls), len(rules.raw))
 
 
 # --------------------------------------------------------------------------- run report
-def flatten_paths(obj, prefix: str = "", out: set | None = None, depth: int = 0) -> set[str]:
-    out = set() if out is None else out
-    if depth > 4:
-        return out
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            p = f"{prefix}.{k}" if prefix else k
-            out.add(p)
-            flatten_paths(v, p, out, depth + 1)
-    elif isinstance(obj, list):
-        for v in obj[:3]:
-            flatten_paths(v, prefix + "[]", out, depth + 1)
-    return out
-
-
-OBSERVED = {
-    "featuredType": lambda p: p.get("featuredType"),
-    "category": lambda p: p.get("category"),
-    "payment_method": lambda p: p.get("payment_method"),
-    "payment_plans[0].duration": lambda p: ((p.get("payment_plans") or [{}])[0] or {}).get("duration"),
-    "previewDetails.propertyView": lambda p: (p.get("previewDetails") or {}).get("propertyView"),
-    "previewDetails.propertyTypeSlug": lambda p: (p.get("previewDetails") or {}).get("propertyTypeSlug"),
-    "isCallRequest": lambda p: p.get("isCallRequest"),
-    "is_project_or_unit": lambda p: p.get("is_project_or_unit"),
-    "price_is_null_or_zero": lambda p: not p.get("price"),
-}
-
-
-def payload_survey(db: DB, run_id: int) -> dict:
-    """Which payload keys are always / sometimes present, and which values occur. Answers the brief's open questions
-    from data. Reads the stored raw_json of every listing seen in this run."""
-    keys: Counter = Counter()
-    obs: dict[str, Counter] = {k: Counter() for k in OBSERVED}
-    n = 0
-    for r in db.conn.execute("SELECT raw_json FROM listings WHERE last_seen_run=? AND raw_json IS NOT NULL", (run_id,)):
-        p = unzjson(r["raw_json"])
-        n += 1
-        keys.update(flatten_paths(p))
-        for k, fn in OBSERVED.items():
-            try:
-                obs[k][json.dumps(fn(p), ensure_ascii=False)] += 1
-            except Exception:  # noqa: BLE001
-                obs[k]["<error>"] += 1
-    always = sorted(k for k, c in keys.items() if c == n)
-    sometimes = {k: f"{c}/{n}" for k, c in sorted(keys.items()) if c != n}
-    return {"payload_objects": n, "keys_always_present": always, "keys_sometimes_present": sometimes,
-            "observed_values": {k: dict(c.most_common(25)) for k, c in obs.items()},
-            "coordinate_keys_seen": sorted(k for k in keys if re.search(r"(^|\.)(lat|lng|lon|latitude|longitude)$", k, re.I)),
-            "date_keys_seen": sorted(k for k in keys if re.search(r"(created|posted|published|date)", k, re.I)),
-            "furnished_keys_seen": sorted(k for k in keys if re.search(r"furnish", k, re.I))}
-
-
-def build_run_report(db: DB, run_id: int, eng: Engine | None, info: dict, site_total: int | None, stopped: str) -> dict:
-    row = db.conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-    pg = db.conn.execute("SELECT COUNT(*) n, SUM(status='ok') ok, SUM(status='error') err, SUM(parse_source='payload') pay,"
-                         "SUM(parse_source='card') card, SUM(id_match=0) idm, SUM(ld_match=0) ldm, SUM(n_disagree) dis "
-                         "FROM pages WHERE source=?", (row["source"],)).fetchone()
-    seen_rows = [dict(r) for r in db.conn.execute(
-        "SELECT * FROM listings WHERE last_seen_run=?", (run_id,))]
-    n = len(seen_rows) or 1
-    cov = {f: round(100 * sum(r.get(f) is not None for r in seen_rows) / n, 2)
-           for f in ("title", "price_monthly", "area_sqm", "location", "photo_count", "advertiser_name", "property_type",
-                     "advertiser_id", "finish_type", "floor", "photos", "updated_at", "posted_date", "furnished", "lat",
-                     "date_posted_iso", "amenities_codes", "seller_score", "payment_plans_json", "translations_ar_title",
-                     "reference_number", "images_jsonld", "address")}
-    res = [r for r in seen_rows if r.get("property_type") in RESIDENTIAL_TYPES]
-    cov["beds_residential"] = round(100 * sum(r["beds"] is not None for r in res) / len(res), 2) if res else None
-    cov["baths_residential"] = round(100 * sum(r["baths"] is not None for r in res) / len(res), 2) if res else None
-    dis = [dict(r) for r in db.conn.execute("SELECT id, field, payload_value, card_value FROM disagreements WHERE run_id=?", (run_id,))]
-    by_field = Counter(d["field"] for d in dis)
-    unknown = Counter(r["property_type_raw"] for r in seen_rows if r.get("property_type") is None and r.get("property_type_raw"))
-    price_pct = 100 * (by_field["price"]) / n
-    area_pct = 100 * (by_field["area"]) / n
-    report = {
-        "run_id": run_id, "script_version": __version__, "source": row["source"], "started_at": row["started_at"],
-        "ended_at": now_iso(), "stopped_reason": stopped, "complete": info["complete"],
-        "incomplete_reasons": info.get("incomplete_reasons", []),
-        "site_total": site_total, "listings_seen": info["seen"], "new_listings": row["new_listings"],
-        "delisted_this_run": info["delisted"], "prev_complete_seen": info.get("prev_complete_seen"),
-        "pages": {"expected": info.get("expected_pages"), "ok": pg["ok"] or 0, "errors": pg["err"] or 0,
-                  "parsed_from_payload": pg["pay"] or 0, "fell_back_to_cards": pg["card"] or 0,
-                  "payload_card_id_mismatch": pg["idm"] or 0, "ldjson_card_id_mismatch": pg["ldm"] or 0},
-        "engine": dict(eng.metrics) if eng else {},
-        "retries": (eng.metrics["retries"] if eng else 0), "blocks": (eng.metrics["blocks"] if eng else 0),
-        "payload_vs_card": {"disagreements_total": len(dis), "by_field": dict(by_field),
-                            "price_disagree_pct": round(price_pct, 3), "area_disagree_pct": round(area_pct, 3),
-                            "listed": dis},
-        "coverage_pct": cov, "coverage_by_type": coverage_by_type(seen_rows),
-        "unknown_property_slugs": dict(unknown.most_common()),
-        "survey": payload_survey(db, run_id),
+def build_run_report(db: DB, run_id: int, eng: Engine, info: dict, site_total: int | None, stopped: str) -> dict:
+    run = db.conn.execute("SELECT source, started_at, new_listings FROM runs WHERE id=?", (run_id,)).fetchone()
+    cards_only = db.conn.execute("SELECT COUNT(*) FROM pages WHERE source=? AND parse_source='card'",
+                                 (run["source"],)).fetchone()[0]
+    rows = [dict(r) for r in db.conn.execute(
+        "SELECT price_monthly, area_sqm, property_type, property_type_raw, property_type_title, governorate "
+        "FROM listings WHERE last_seen_run=?", (run_id,))]
+    dis = db.conn.execute("SELECT field, COUNT(*) c FROM disagreements WHERE run_id=? GROUP BY field", (run_id,))
+    return {
+        "run_id": run_id, "script_version": __version__, "transport": eng.args.fetcher, "source": run["source"],
+        "started_at": run["started_at"], "ended_at": now_iso(), "stopped_reason": stopped,
+        "complete": info["complete"], "incomplete_reasons": info["incomplete_reasons"], "site_total": site_total,
+        "listings_seen": info["seen"], "new_listings": run["new_listings"], "delisted": info["delisted"],
+        "pages": {"ok": info["ok_pages"], "errors": info["page_errors"], "expected": info["expected_pages"],
+                  "fell_back_to_cards": cards_only},
+        "requests": dict(eng.metrics),
+        "payload_vs_card_disagreements": {r["field"]: r["c"] for r in dis},
+        "coverage_pct": {f: _pct(rows, f) for f in ("price_monthly", "area_sqm", "property_type", "governorate")}
+        if rows else {},
+        "unknown_property_slugs": unknown_types(rows),
     }
-    return report
+
+
+def unknown_types(rows: list[dict]) -> dict[str, int]:
+    """"slug (site label)" -> rows, for slugs that could not be classified."""
+    return dict(Counter(f"{r['property_type_raw']} ({r.get('property_type_title') or 'no label'})" for r in rows
+                        if r.get("property_type") is None and r.get("property_type_raw")).most_common())
 
 
 def write_run_report(report: dict, runs_dir: str) -> Path:
@@ -2542,6 +2078,12 @@ def write_run_report(report: dict, runs_dir: str) -> Path:
 
 
 # --------------------------------------------------------------------------- crawl
+def stop_context(trigger: str, expected: int | None, seen: int, total: int | None) -> str:
+    """The persisted stopped_reason: what ended the cycle and how far it had got."""
+    share = f", {100 * seen / total:.1f}%" if total else ""
+    return f"{trigger} (of ~{expected or '?'} expected pages; {seen} of ~{total or '?'} site total{share})"
+
+
 class Crawler:
     def __init__(self, eng: Engine):
         self.eng = eng
@@ -2549,8 +2091,6 @@ class Crawler:
         self.args = eng.args
 
     async def crawl_source(self, source: str, allow_delist: bool) -> dict:
-        if is_listing_url(source):
-            return await self._crawl_listing(source)
         run_id, resumed = self.db.begin_cycle(source, fresh=self.args.refresh)
         log.info("%s cycle (run #%d)", "resuming unfinished" if resumed else "starting new", run_id)
         try:
@@ -2561,94 +2101,39 @@ class Crawler:
         res["run_id"] = run_id
         return res
 
-    async def _crawl_listing(self, source: str) -> dict:
-        """A single-listing URL as a crawl source: one fetch, one row. A new listing is inserted from its detail page;
-        a listing the DB already knows is enriched in place (same row, same column semantics, detail data refreshes it).
-        Never delists anything on its own except a confirmed 404/410 of this very listing."""
-        db, args = self.db, self.args
-        lid = _listing_id(source)
-        run_id = db.new_run("crawl", source)
-        log.info("listing-detail run #%d: %s", run_id, source)
-        try:
-            res = await self.eng.fetch(source)
-            info = {"complete": True, "seen": 0, "delisted": 0, "page_errors": 0, "ok_pages": 0, "expected_pages": 1,
-                    "prev_complete_seen": None, "incomplete_reasons": []}
-            new = 0
-            if res.status in (404, 410):
-                db.record_page(source, 1, "empty", 0, [], f"http {res.status}")
-                info["delisted"] = db.conn.execute("UPDATE listings SET active=0, delisted_run=? WHERE id=? AND active=1",
-                                                   (run_id, lid)).rowcount
-                stopped = f"HTTP {res.status}: the listing is gone"
-            elif res.status != 200:
-                db.record_page(source, 1, "error", 0, None, f"http {res.status}")
-                info.update(complete=False, page_errors=1, incomplete_reasons=[f"HTTP {res.status}"])
-                stopped = f"HTTP {res.status}"
-            else:
-                try:
-                    pp = parse_detail_record(res.text, source)
-                except PayloadError as e:
-                    self._save_failed_sample(res.text, "canary_failed_detail.html")
-                    raise SchemaChanged(f"the detail page no longer carries a decodable listing object: {e}\n"
-                                        f"The page was saved to {args.samples_dir}/canary_failed_detail.html. "
-                                        "Nothing was written to the database.") from e
-                problems = detail_canary(pp)
-                if problems:
-                    self._save_failed_sample(res.text, "canary_failed_detail.html")
-                    raise SchemaChanged("the detail page no longer looks like what the parser expects:\n  - " +
-                                        "\n  - ".join(problems) + f"\nThe page was saved to {args.samples_dir}/"
-                                        "canary_failed_detail.html. Nothing was written to the database.")
-                for note in pp.notes:
-                    log.warning("detail page: %s", note)
-                row = pp.rows[0]
-                if args.save_raw:
-                    db.save_raw_page(source, 1, run_id, res.text)
-                if db.conn.execute("SELECT 1 FROM listings WHERE id=?", (row["id"],)).fetchone():
-                    db.enrich_from_detail(row, pp, run_id, prefer_detail=True)
-                else:
-                    new = db.upsert_rows(source, 1, pp.rows, pp.disagreements, run_id)
-                db.save_detail(row["id"], parse_detail(res.text, source))
-                db.record_page(source, 1, "ok", 1, [row["id"]], pp=pp)
-                info.update(seen=1, ok_pages=1)
-                stopped = "single listing page"
-            db.commit()
-        except BaseException as e:  # noqa: BLE001
-            db.end_run(run_id, status="interrupted", stopped_reason=type(e).__name__)
-            raise
-        db.end_run(run_id, status="finished", complete=int(info["complete"]), site_total=1, stopped_reason=stopped,
-                   seen=info["seen"], new_listings=new, stats_json=json.dumps(info))
-        report = build_run_report(db, run_id, self.eng, info, 1, stopped)
-        rpath = write_run_report(report, args.runs_dir)
-        return {"source": source, "stopped": stopped, "natural": True, "new": new, "in_db": db.count_listings(),
-                "site_total": 1, "report": report, "report_path": str(rpath), "run_id": run_id, **info}
-
-    def _save_failed_sample(self, text: str, name: str) -> None:
-        d = Path(self.args.samples_dir)
-        d.mkdir(parents=True, exist_ok=True)
-        (d / name).write_text(text, encoding="utf-8")
-
     async def _crawl(self, source: str, run_id: int, allow_delist: bool) -> dict:
         db, args = self.db, self.args
         total = int(db.meta_get(f"total:{source}") or 0) or None
         per_page = int(db.meta_get(f"per_page:{source}") or 0) or None
-        first_row = db.page_row(source, 1)
-        first_ids = set(json.loads(first_row["ids"])) if first_row and first_row["ids"] else None
+        cycle_ids: set[int] = set()      # every id met in this cycle, rebuilt in page order on resume
+        repeats, repeat_end = 0, False   # consecutive pages without an unseen id
+
+        def count_repeats(ids) -> None:
+            nonlocal repeats
+            repeats = 0 if set(ids) - cycle_ids else repeats + 1
+            cycle_ids.update(ids)
+
         first_query = db.meta_get(f"query:{source}")
         n, new_total, pages_done, errors_in_row, payload_fail_streak = 1, 0, 0, 0, 0
         started = time.monotonic()
-        stopped = "reached --max-pages"
+        stopped = ""
         natural = False
         expected = math.ceil(total / per_page) if total and per_page else None
 
         while True:
             limit, by_total = args.max_pages, False
-            if expected and expected + 5 < limit:
-                limit, by_total = expected + 5, True
+            # `expected` is only an estimate and the site serves pages beyond it. An empty page or repeated ids end
+            # the cycle; this limit is the safety net.
+            slack = max(10, expected // 10) if expected else 0
+            if expected and expected + slack < limit:
+                limit, by_total = expected + slack, True
             if n > limit:
-                stopped = "reached expected last page" if by_total else "reached --max-pages"
+                stopped = f"safety limit {slack} pages past the expected last page" if by_total else f"reached --max-pages {args.max_pages}"
                 natural = by_total
                 break
             row = db.page_row(source, n)
             if row and row["status"] == "ok" and n != 1:   # page 1 is always re-fetched: it is the schema canary
+                count_repeats(json.loads(row["ids"] or "[]"))
                 n += 1
                 continue
 
@@ -2658,13 +2143,17 @@ class Crawler:
                 db.record_page(source, n, "empty", 0, [], f"http {res.status}")
                 db.commit()
                 natural = not (expected and n <= expected)
-                stopped = f"HTTP {res.status} at page {n} (end of results)"
+                stopped = f"HTTP {res.status} at page {n}, end of results"
                 break
             if res.status != 200:
                 db.record_page(source, n, "error", 0, None, f"http {res.status}")
                 db.commit()
                 errors_in_row += 1
+                repeats = 0
                 log.error("page %d: HTTP %d", n, res.status)
+                if n == 1:   # without page 1 there is no schema canary: write nothing from deeper pages
+                    stopped = f"HTTP {res.status} on page 1, check the URL / --governorate"
+                    break
                 if errors_in_row >= 3:
                     stopped = "3 consecutive page errors"
                     break
@@ -2675,12 +2164,13 @@ class Crawler:
             if n == 1:
                 problems = schema_canary(pp)
                 if problems:
-                    (Path(args.samples_dir) / "canary_failed_page1.html").parent.mkdir(parents=True, exist_ok=True)
+                    Path(args.samples_dir).mkdir(parents=True, exist_ok=True)
                     (Path(args.samples_dir) / "canary_failed_page1.html").write_text(res.text, encoding="utf-8")
                     raise SchemaChanged(
                         "page 1 no longer looks like what the parser expects:\n  - " + "\n  - ".join(problems) +
+                        f"\nPage shape: {json.dumps(page_shape(res.text), ensure_ascii=False)}"
                         f"\nThe page was saved to {args.samples_dir}/canary_failed_page1.html. Nothing was written to the "
-                        "database. Run `probe` and compare with the fixtures.")
+                        "database.")
                 if pp.total:
                     total = pp.total
                     db.meta_set(f"total:{source}", total)
@@ -2701,6 +2191,7 @@ class Crawler:
             if pp.cards and pp.payload is None:
                 payload_fail_streak += 1
                 if payload_fail_streak >= MAX_PAYLOAD_FAIL_STREAK:
+                    self.eng._save_sample("payload_failed.html", res.text)
                     raise SchemaChanged(f"no usable embedded payload on {payload_fail_streak} pages in a row "
                                         f"(last: page {n}). The site probably changed its page structure.")
             elif pp.payload is not None:
@@ -2731,21 +2222,12 @@ class Crawler:
                     break
 
             ids = [c.id for c in pp.cards]
-            if n > 1 and first_ids and set(ids) == first_ids:
-                db.record_page(source, n, "wrap", len(ids), ids)
-                db.commit()
-                log.warning("page %d returned the same listings as page 1 (pagination wraps).", n)
-                natural = False
-                stopped = f"pagination wraps at page {n}"
-                break
-
             if args.save_raw:
                 db.save_raw_page(source, n, run_id, res.text)
             new = db.upsert_rows(source, n, pp.rows, pp.disagreements, run_id)
             db.record_page(source, n, "ok", len(ids), ids, pp=pp)
             db.commit()
-            if n == 1:
-                first_ids = set(ids)
+            count_repeats(ids)
             errors_in_row = 0
             new_total += new
             pages_done += 1
@@ -2754,10 +2236,16 @@ class Crawler:
             eta = (expected - n) / rate if rate and expected else float("nan")
             log.info("page %d/%s  cards=%d new=%d disagree=%d src=%s db=%d  eta=%s", n, expected or "?", len(ids), new,
                      len(pp.disagreements), pp.parse_source, db.count_listings(), fmt_eta(eta))
+            if args.stop_after_repeat and repeats >= args.stop_after_repeat:
+                stopped = f"repeating ids on pages {n - repeats + 1}-{n}"
+                natural = repeat_end = True
+                break
             n += 1
 
-        info = db.finalize_cycle(source, run_id, natural, total, expected, args.delist_after, allow_delist)
+        info = db.finalize_cycle(source, run_id, natural, total, expected, args.delist_after, allow_delist, repeat_end)
         prev_new = db.conn.execute("SELECT new_listings FROM runs WHERE id=?", (run_id,)).fetchone()[0] or 0
+        stopped = stop_context(stopped, expected, info["seen"], total)
+        log.info("stopped: %s", stopped)
         db.end_run(run_id, status="finished", complete=int(info["complete"]), site_total=total, stopped_reason=stopped,
                    seen=info["seen"], new_listings=prev_new + new_total, stats_json=json.dumps(info))
         report = build_run_report(db, run_id, self.eng, info, total, stopped)
@@ -2768,148 +2256,25 @@ class Crawler:
                 "site_total": total, "report": report, "report_path": str(rpath), **info}
 
 
-# --------------------------------------------------------------------------- details (phase 4)
-class DetailRunner:
-    def __init__(self, eng: Engine):
-        self.eng = eng
-        self.db = eng.db
-        self.args = eng.args
-
-    async def run(self) -> dict:
-        fields = [f for f in (self.args.fields or "").split(",") if f] or None
-        todo = self.db.pending_detail_ids(self.args.limit, self.args.retry_errors, self.args.redo, fields)
-        stats = {"ok": 0, "gone": 0, "deactivated": 0, "error": 0, "enriched": 0, "payload_missing": 0, "todo": len(todo)}
-        run_id = self.db.new_run("details", None)
-        if not todo:
-            self.db.end_run(run_id, status="finished", complete=1, stats_json=json.dumps(stats))
-            return stats
-        queue: asyncio.Queue = asyncio.Queue()
-        for item in todo:
-            queue.put_nowait(item)
-        started = time.monotonic()
-        blocked: list[BlockedError] = []
-        schema_err: list[SchemaChanged] = []
-        empty_streak = 0
-        payload_fail_streak = 0
-        warned = False
-
-        async def worker():
-            nonlocal empty_streak, warned, payload_fail_streak
-            while not self.eng.stop:
-                try:
-                    lid, url = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                try:
-                    r = await self.eng.fetch(url)
-                except BlockedError as e:
-                    blocked.append(e)
-                    self.eng.stop = True
-                    return
-                except FetchError as e:
-                    log.error("detail %d: %s", lid, e)
-                    self.db.mark_detail(lid, "error")
-                    stats["error"] += 1
-                    continue
-                final_path = urlparse(r.url).path
-                if r.status in (404, 410):
-                    self.db.mark_detail(lid, "gone", deactivate_run=run_id)   # confirmed gone: strongest delisting signal
-                    stats["gone"] += 1
-                    stats["deactivated"] += 1
-                elif r.status == 200 and "/listing/" not in final_path:
-                    self.db.mark_detail(lid, "gone")   # redirected away: not confirmed, leave active
-                    stats["gone"] += 1
-                elif r.status == 200:
-                    d = parse_detail(r.text, url)
-                    self.db.save_detail(lid, d)
-                    stats["ok"] += 1
-                    try:
-                        rec = parse_detail_record(r.text, url)
-                    except PayloadError as e:
-                        stats["payload_missing"] += 1
-                        payload_fail_streak += 1
-                        log.warning("detail %d: %s", lid, e)
-                        if payload_fail_streak >= 2 * MAX_PAYLOAD_FAIL_STREAK:
-                            schema_err.append(SchemaChanged(f"no decodable listing object on {payload_fail_streak} detail "
-                                                            f"pages in a row (last: {url}). The site probably changed its page structure."))
-                            self.eng.stop = True
-                            return
-                    else:
-                        payload_fail_streak = 0
-                        if rec.rows[0]["id"] == lid and self.db.enrich_from_detail(rec.rows[0], rec, None):
-                            stats["enriched"] += 1
-                    mapped = any(d.get(c) is not None for c in DETAIL_LABELS)
-                    empty_streak = 0 if mapped else empty_streak + 1
-                    if empty_streak >= 20 and not warned:
-                        warned = True
-                        log.warning("20 detail pages in a row matched none of the known labels. The detail parser needs "
-                                    "tuning: run `probe` and send samples/detail.html.")
-                else:
-                    log.error("detail %d: HTTP %d", lid, r.status)
-                    self.db.mark_detail(lid, "error")
-                    stats["error"] += 1
-                done = stats["ok"] + stats["gone"] + stats["error"]
-                if done % 25 == 0:
-                    self.db.commit()
-                    rate = done / (time.monotonic() - started)
-                    log.info("details %d/%d  ok=%d gone=%d err=%d  eta=%s", done, stats["todo"], stats["ok"],
-                             stats["gone"], stats["error"], fmt_eta((stats["todo"] - done) / rate if rate else float("nan")))
-
-        try:
-            await asyncio.gather(*[worker() for _ in range(max(1, self.args.concurrency))])
-        finally:
-            self.db.commit()
-            self.db.end_run(run_id, status="interrupted" if (blocked or schema_err) else "finished",
-                            complete=0 if (blocked or schema_err) else 1,
-                            stats_json=json.dumps(stats))
-        if blocked:
-            raise blocked[0]
-        if schema_err:
-            raise schema_err[0]
-        return stats
-
-
-def detail_plan(db: DB) -> dict:
-    """The phase-4 decision numbers: which target fields the payload left empty, and the cost of fetching them."""
-    q = lambda sql: db.conn.execute(sql).fetchone()[0]  # noqa: E731
-    act = q("SELECT COUNT(*) FROM listings WHERE active=1")
-    plan = {"active_listings": act}
-    for name, cond in (("posted_date", "posted_date IS NULL"), ("furnished", "furnished IS NULL"),
-                       ("coordinates", "lat IS NULL"), ("payment_method", "payment_method IS NULL AND payment_method_label IS NULL"),
-                       ("year_built", "year_built IS NULL"), ("floor", "floor IS NULL"),
-                       ("date_posted_iso", "date_posted_iso IS NULL"), ("amenities", "amenities_codes IS NULL"),
-                       ("payment_plans", "payment_plans_json IS NULL"), ("images_jsonld", "images_jsonld IS NULL"),
-                       ("translations_ar", "translations_ar_title IS NULL AND translations_ar_description IS NULL"),
-                       ("reference_number", "reference_number IS NULL")):
-        plan[f"missing_{name}"] = q(f"SELECT COUNT(*) FROM listings WHERE active=1 AND {cond}")
-    plan["detail_ok_so_far"] = q("SELECT COUNT(*) FROM listings WHERE detail_status='ok'")
-    plan["detail_page_cost"] = f"about 357 KB per page uncompressed; at 1 req/s the full pass is {act} seconds " \
-                               f"(~{fmt_eta(act)}) and ~{act * 357 / 1024 / 1024:.1f} GB"
-    return plan
-
-
 # --------------------------------------------------------------------------- export
 # (key, header, arrow type, source, meaning, how NULL is treated), grouped. The group is the first column of the
 # Data dictionary sheet and the order of the groups is the column order of every export.
 _COL_SPEC: dict[str, list[tuple]] = {
     "Identity": [
-        ("id", "ID", "int64", "payload / JSON-LD url", "Aqarmap listing id (primary key)", "never null"),
-        ("url", "URL", "string", "payload slug / card link / JSON-LD url", "Canonical listing URL", "never null"),
-        ("title", "Title", "string", "JSON-LD name, else payload", "Raw seller-entered title; never used to derive the type", "no data"),
-        ("reference_number", "Reference no.", "string", "payload reference_number, detail fallback", "Advertiser's own reference number", "not provided"),
-        ("section_slug", "Section", "string", "payload section.slug, else URL / JSON-LD category", "for-rent | for-sale", "no data"),
-        ("status", "Status code", "int64", "payload status", "Numeric listing status (2 = live on the sample; the full mapping is not published)", "no data"),
+        ("id", "ID", "int64", "payload / card link", "Aqarmap listing id (primary key)", "never null"),
+        ("url", "URL", "string", "card link, else payload slug", "Canonical listing URL", "never null"),
+        ("title", "Title", "string", "payload, card fallback", "Raw seller-entered title; never used to derive the type", "no data"),
+        ("reference_number", "Reference no.", "string", "payload reference_number", "Advertiser's own reference number", "not provided"),
+        ("section_slug", "Section", "string", "payload section.slug, else URL", "for-rent | for-sale", "no data"),
+        ("status", "Status code", "int64", "payload status", "Numeric listing status (the mapping is not published)", "no data"),
         ("status_label", "Status label", "string", "payload status_label", "i18n key such as label.status.live; stored raw", "no data"),
         ("category", "Category", "string", "payload category", "Raw site category code, meaning unconfirmed", "no data"),
-        ("category_ld", "Category (JSON-LD)", "string", "JSON-LD category", "ForRent | ForSale", "no JSON-LD block (results-page rows)"),
-        ("payload_kind", "Payload kind", "string", "crawl", "list = row built from a results page | detail = enriched from a detail page", "card-only row"),
         ("parse_source", "Parsed from", "string", "crawl", "payload | card (page fell back to cards)", "never null"),
-        ("availability", "Availability", "string", "JSON-LD offers.availability", "schema.org availability with the URL prefix removed", "no JSON-LD block"),
     ],
     "Price": [
         ("price_monthly", "Price (EGP/month)", "float64", "payload payment_plans (30 d), else price + period",
          "Monthly price. The 30-day plan when the payload has one; otherwise the listed price normalised (day x30, week x52/12, year /12; see Flags)", "no price, call-for-price or unknown period"),
-        ("price_amount", "Listed price", "float64", "JSON-LD offers.price, else payload price", "Headline price in its own period", "no price / call for price"),
+        ("price_amount", "Listed price", "float64", "payload price, card fallback", "Headline price in its own period", "no price / call for price"),
         ("price_period", "Price period", "string", "card <data> text, else the matching payment plan", "month | day | week | year", "period not shown and no plan matches"),
         ("daily_rate", "Daily rate (EGP)", "float64", "payload payment_plans (1 d), else card", "Explicit per-day price of the listing", "no per-day price shown"),
         ("price_per_sqm", "Price per m²", "float64", "derived", "price_monthly / area_sqm", "either input is null"),
@@ -2918,42 +2283,40 @@ _COL_SPEC: dict[str, list[tuple]] = {
         ("payment_plans_json", "Payment plans", "string", "payload payment_plans", "JSON list of every plan: duration (days), price, deposit, down payment...", "no plans / call for price"),
     ],
     "Property": [
-        ("property_type", "Type", "string", "payload property_type.slug / previewDetails.propertyTypeSlug", "Canonical property type slug", "slug missing or not in the canonical set (see Flags)"),
+        ("property_type", "Type", "string", "payload type slug, else the site's type label", "Canonical property type", "neither the slug nor the site's type label is a known type (see Flags)"),
         ("property_type_raw", "Type (raw slug)", "string", "payload", "Slug exactly as the site sent it", "no data"),
-        ("property_type_ld", "Type (JSON-LD)", "string", "JSON-LD itemOffered.@type", "schema.org type of the offered item", "no JSON-LD block"),
-        ("area_sqm", "Area (m²)", "float64", "JSON-LD floorSize, else payload area, card, detail", "Area in square metres", "no data"),
-        ("beds", "Beds", "int64", "JSON-LD numberOfRooms / payload attributes.rooms", "Bedrooms, residential types only", "non-residential type, unknown type or no data"),
-        ("baths", "Baths", "int64", "JSON-LD numberOfBathroomsTotal / payload attributes.baths", "Bathrooms, residential types only", "non-residential type, unknown type or no data"),
-        ("beds_raw", "Beds (raw)", "string", "JSON-LD / payload", "Rooms value for every type", "no data"),
-        ("baths_raw", "Baths (raw)", "string", "JSON-LD / payload", "Baths value for every type", "no data"),
-        ("floor", "Floor", "string", "payload attributes.floor, detail fallback", "Floor as entered", "no data"),
-        ("finish_type", "Finish type", "string", "payload attributes.finish-type, detail fallback", "Raw enum string, e.g. SUPER_LUX", "no data"),
-        ("year_built", "Year built", "string", "payload, detail fallback", "Year built", "empty in the payload"),
+        ("area_sqm", "Area (m²)", "float64", "payload area, card fallback", "Area in square metres", "no data"),
+        ("beds", "Beds", "int64", "payload attributes.rooms", "Bedrooms, residential types only", "non-residential type, unknown type or no data"),
+        ("baths", "Baths", "int64", "payload attributes.baths", "Bathrooms, residential types only", "non-residential type, unknown type or no data"),
+        ("beds_raw", "Beds (raw)", "string", "payload", "Rooms value for every type", "no data"),
+        ("baths_raw", "Baths (raw)", "string", "payload", "Baths value for every type", "no data"),
+        ("floor", "Floor", "string", "payload attributes.floor", "Floor as entered", "no data"),
+        ("finish_type", "Finish type", "string", "payload attributes.finishType", "Raw enum string, e.g. SUPER_LUX", "no data"),
+        ("year_built", "Year built", "string", "payload", "Year built", "empty in the payload"),
         ("view_code", "View code", "int64", "payload property_view", "Numeric view code; no mapping is assumed", "no data"),
         ("property_view_label", "View label", "string", "payload property_view_label", "Raw i18n label key, e.g. label.property_view.main_street", "no data"),
-        ("furnished", "Furnished", "string", "payload flag, furnished-* type slug, else detail page", "yes / no / raw detail text", "not available from any source"),
+        ("furnished", "Furnished", "string", "payload flag or furnished-* type", "yes / no", "usually empty: results pages rarely say"),
         ("amenities_codes", "Amenities (unit)", "string", "payload amenities", "JSON list of the amenity codes this unit actually has", "none listed"),
-        ("amenities_jsonld", "Amenities (JSON-LD)", "string", "JSON-LD amenityFeature", "JSON list of names. The site marks every allowed amenity true, so this is broader than Amenities (unit)", "no JSON-LD block"),
         ("property_type_amenities_json", "Amenities allowed for type", "string", "payload property_type.amenities", "JSON list of every amenity the TYPE allows. Context only, never a union with the unit's amenities", "no data"),
         ("description_en", "Description (EN)", "string", "payload description", "English description (often a template sentence)", "no data"),
     ],
     "Location": [
-        ("district", "District", "string", "payload location path, card / JSON-LD fallback", "District name", "no data"),
-        ("area_name", "Area / compound", "string", "payload location path, card fallback", "Most specific location name", "listing sits at district level"),
+        ("governorate", "Governorate", "string", "payload location path segment 1, card URL fallback",
+         "The site's top-level region. 'Cairo' is Greater Cairo and includes Giza", "no location data"),
+        ("district", "District", "string", "payload location path, card fallback", "District name",
+         "listing sits at governorate level, or directly under a compounds group"),
+        ("area_name", "Area / compound", "string", "payload location path, card fallback", "Most specific location name", "listing sits at district or governorate level"),
         ("district_id", "District ID", "int64", "payload location.parent", "Location id of the district", "parent is a group such as 'Compounds in X'"),
         ("area_id", "Area ID", "int64", "payload location.id", "Location id of the area", "listing sits at district level"),
-        ("address", "Address", "string", "payload address, else JSON-LD streetAddress", "Street address as written, comma separated", "no data"),
-        ("lat", "Lat", "float64", "JSON-LD geo, else payload center_lat / lat, else detail page", "Latitude inside the Alexandria box; shared-centroid rows dropped", "no coordinates or centroid"),
-        ("lng", "Lng", "float64", "JSON-LD geo, else payload center_lng / lng, else detail page", "Longitude, same rules as Lat", "no coordinates or centroid"),
-        ("country", "Country", "string", "JSON-LD address.addressCountry", "ISO country code", "no JSON-LD block"),
-        ("breadcrumb_path", "Breadcrumbs", "string", "Breadcrumb-schema", "JSON list of the breadcrumb names, outermost first. Not used to fill any other field", "no breadcrumb schema"),
+        ("address", "Address", "string", "payload address", "Street address as written, comma separated", "no data"),
+        ("lat", "Lat", "float64", "payload lat / center_lat", "Latitude within 22..32; blank in exports when many listings share the point", "usually empty: results pages rarely carry coordinates"),
+        ("lng", "Lng", "float64", "payload lng / center_lng", "Longitude, same rules as Lat", "no coordinates or centroid"),
     ],
     "Advertiser": [
-        ("advertiser_id", "Advertiser ID", "int64", "payload user.id", "Aqarmap user id of the advertiser (the spec's seller.id)", "no data (never means owner)"),
-        ("advertiser_name", "Advertiser", "string", "payload user.fullName / full_name, card logo fallback", "Advertiser display name (the spec's seller.full_name)", "no data (never means owner)"),
+        ("advertiser_id", "Advertiser ID", "int64", "payload user.id", "Aqarmap user id of the advertiser", "no data (never means owner)"),
+        ("advertiser_name", "Advertiser", "string", "payload user.fullName / full_name, card logo fallback", "Advertiser display name", "no data (never means owner)"),
         ("has_paid_logo", "Paid logo", "int64", "payload user.has_active_logo_service", "1 if the agency pays for the card logo", "no data"),
         ("seller_type", "Seller type code", "int64", "payload user.user_type", "Numeric seller code (1 = agency, inferred; no mapping is published)", "no data"),
-        ("detail_seller_type", "Seller type (detail page)", "string", "detail page label", "Detail-page seller taxonomy (e.g. Developer); differs from the numeric code", "detail page not fetched or label absent"),
         ("seller_active_listings", "Seller active listings", "int64", "payload user.activeListingsCount", "Seller's listing counter. The page's other counter (topSellerData) has different semantics and is not stored", "no data"),
         ("seller_score", "Seller score", "float64", "payload user.score", "Seller score, not the listing's", "no score"),
         ("seller_logo_url", "Seller logo", "string", "payload user.logo.thumbnails.large", "Logo image URL", "no logo"),
@@ -2969,15 +2332,13 @@ _COL_SPEC: dict[str, list[tuple]] = {
     ],
     "Media": [
         ("photo_count", "Photos", "int64", "payload photosCount, card / photos list fallback", "Number of photos", "no data"),
-        ("photos", "Photo URLs", "string", "payload previewDetails.largePhotos, else JSON-LD image", "JSON list of large photo URLs", "no data"),
-        ("images_jsonld", "Photo URLs (JSON-LD)", "string", "JSON-LD image", "JSON list of the full gallery (a detail page can carry more than the payload)", "no JSON-LD block"),
+        ("photos", "Photo URLs", "string", "payload previewDetails.largePhotos", "JSON list of large photo URLs", "no data"),
         ("video_url", "Video", "string", "payload video_url", "Video URL", "no video"),
         ("brochure", "Brochure", "string", "payload brochure", "Brochure URL", "no brochure"),
     ],
     "Dates": [
         ("updated_at", "Updated at", "string", "payload updated_at", "Last update, ISO with offset. Not the posting date", "no data"),
-        ("posted_date", "Posted", "string", "payload if present, else JSON-LD datePosted, else detail page", "Posting date. Never filled from updated_at", "not available from any source"),
-        ("date_posted_iso", "Posted (ISO UTC)", "string", "JSON-LD datePosted", "ISO 8601 UTC, e.g. 2026-11-17T19:41:27Z. Kept as the site serves it, even when it lies in the future", "no JSON-LD block"),
+        ("posted_date", "Posted", "string", "payload, if present", "Posting date. Never filled from updated_at", "usually empty: results pages do not carry it"),
     ],
     "Translations / SEO": [
         ("translations_ar_title", "Title (AR)", "string", "payload translations[ar].title", "Arabic title", "no Arabic translation"),
@@ -2995,41 +2356,23 @@ _COL_SPEC: dict[str, list[tuple]] = {
 }
 _COLS = [c for cols in _COL_SPEC.values() for c in cols]
 _COL_GROUP = {c[0]: grp for grp, cols in _COL_SPEC.items() for c in cols}
-_JSON_COLS = {"amenities_codes", "amenities_jsonld", "property_type_amenities_json", "payment_plans_json",
-              "images_jsonld", "breadcrumb_path"}
+_JSON_COLS = {"amenities_codes", "property_type_amenities_json", "payment_plans_json"}
 EXPORT_COLUMNS = [(k, h) for k, h, *_ in _COLS]
 TEXT_COLS = {k for k, _, t, *_ in _COLS if t == "string" and k not in ("url", "photos", "first_seen", "last_seen")}
-_LOAD_COLS = [c for c, _ in LISTING_COLS if c not in ("card_html", "card_text", "raw_json", "raw_aux_json", "detail_text",
-                                                         "detail_attrs_json")]
+_LOAD_COLS = [c for c, _ in LISTING_COLS if c not in ("card_html", "card_text", "raw_json")]
 
 
-def load_rows(db: DB, with_text: bool = False) -> list[dict]:
-    sel = ", ".join(_LOAD_COLS + (["detail_text"] if with_text else []))
+def load_rows(db: DB) -> list[dict]:
     rows = []
-    for r in db.conn.execute(f"SELECT {sel} FROM listings ORDER BY id"):
+    for r in db.conn.execute(f"SELECT {', '.join(_LOAD_COLS)} FROM listings ORDER BY id"):
         d = dict(r)
         d["photos_list"] = json.loads(d["photos"]) if d.get("photos") else []
-        if with_text:
-            blob = d.get("detail_text")
-            d["detail_text"] = zlib.decompress(blob).decode("utf-8")[:32000] if blob else None
         rows.append(d)
     flags = compute_flags(rows)
     for d in rows:
         d["flags_list"] = flags[d["id"]]
         d["flags"] = ";".join(flags[d["id"]])
-        # payload / card values win; detail values only fill gaps (the raw detail_* columns stay in the DB)
-        for c, dc in (("floor", "detail_floor"), ("finish_type", "detail_finishing"), ("year_built", "detail_year_built"),
-                      ("posted_date", "detail_posted_date"), ("furnished", "detail_furnished"), ("area_sqm", "detail_area_sqm"),
-                      ("reference_number", "detail_reference")):
-            if d.get(c) is None:
-                d[c] = d.get(dc)
-        if d.get("property_type") in RESIDENTIAL_TYPES:
-            for c, dc in (("beds", "detail_beds"), ("baths", "detail_baths")):
-                if d.get(c) is None:
-                    d[c] = d.get(dc)
-        if d.get("lat") is None and "shared_coords" not in flags[d["id"]]:
-            d["lat"], d["lng"] = d.get("detail_lat"), d.get("detail_lng")
-        elif "shared_coords" in flags[d["id"]]:
+        if "shared_coords" in flags[d["id"]]:
             d["lat"] = d["lng"] = None
         d["price_per_sqm"] = round(d["price_monthly"] / d["area_sqm"], 1) if d.get("price_monthly") and d.get("area_sqm") else None
         d["active"] = bool(d.get("active"))
@@ -3059,15 +2402,13 @@ def atomic_write(path: Path, writer) -> None:
         raise
 
 
-def export_csv(rows: list[dict], path: Path, with_text: bool):
-    cols = EXPORT_COLUMNS + ([("detail_text", "Detail text")] if with_text else [])
-
+def export_csv(rows: list[dict], path: Path):
     def w(p: Path):
         with open(p, "w", newline="", encoding="utf-8-sig") as f:   # BOM so Excel reads Arabic correctly
             wr = csv.writer(f)
-            wr.writerow([h for _, h in cols])
+            wr.writerow([h for _, h in EXPORT_COLUMNS])
             for r in rows:
-                wr.writerow([_cell(r, c) for c, _ in cols])
+                wr.writerow([_cell(r, c) for c, _ in EXPORT_COLUMNS])
     atomic_write(path, w)
 
 
@@ -3086,11 +2427,7 @@ def export_jsonl(rows: list[dict], path: Path):
 
 
 def export_parquet(rows: list[dict], path: Path):
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except ImportError as e:
-        raise SystemExit("Parquet needs pyarrow: pip install pyarrow") from e
+    pa, pq = need("pyarrow", "pyarrow"), need("pyarrow.parquet", "pyarrow")
     types = {"int64": pa.int64(), "float64": pa.float64(), "string": pa.string(), "bool": pa.bool_()}
     schema = pa.schema([(k, types[t]) for k, _, t, *_ in _COLS])   # list columns are already JSON strings
     data = {k: [r.get(k) for r in rows] for k, *_ in _COLS}
@@ -3098,7 +2435,11 @@ def export_parquet(rows: list[dict], path: Path):
     atomic_write(path, lambda p: pq.write_table(table, p))
 
 
-def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict, with_text: bool):
+XLSX_MAX_LINKS = 65_000   # Excel allows 65,530 hyperlinks per sheet; later rows keep the URL as plain text
+
+
+def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict):
+    need("openpyxl", "openpyxl")
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -3107,7 +2448,7 @@ def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict, with_text: bo
     def _xl(v):   # Excel rejects control characters and cells over 32,767 characters
         return ILLEGAL_CHARACTERS_RE.sub("", v)[:32000] if isinstance(v, str) else v
 
-    cols = EXPORT_COLUMNS + ([("detail_text", "Detail text")] if with_text else [])
+    cols = EXPORT_COLUMNS
     wb = Workbook()
     ws = wb.active
     ws.title = "Listings"
@@ -3117,13 +2458,13 @@ def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict, with_text: bo
         cell.fill = PatternFill("solid", fgColor="1F3A5F")
         cell.alignment = Alignment(vertical="center")
     idx = {c: i + 1 for i, (c, _) in enumerate(cols)}
-    for r in rows:
+    for n, r in enumerate(rows, start=2):   # not ws.max_row: it scans every cell, quadratic on a national export
         ws.append([_xl(_cell(r, c)) for c, _ in cols])
-        ws.cell(row=ws.max_row, column=idx["url"]).hyperlink = r["url"]
-    widths = {"id": 10, "url": 38, "title": 46, "district": 20, "area_name": 28, "advertiser_name": 22, "photos": 30,
-              "flags": 26, "detail_text": 50, "description_en": 40, "translations_ar_title": 36,
-              "translations_ar_description": 44, "address": 34, "amenities_codes": 24, "amenities_jsonld": 30,
-              "payment_plans_json": 40, "images_jsonld": 30, "breadcrumb_path": 36, "date_posted_iso": 21}
+        if n <= XLSX_MAX_LINKS:
+            ws.cell(row=n, column=idx["url"]).hyperlink = r["url"]
+    widths = {"id": 10, "url": 38, "title": 46, "governorate": 16, "district": 20, "area_name": 28, "advertiser_name": 22, "photos": 30,
+              "flags": 26, "description_en": 40, "translations_ar_title": 36, "translations_ar_description": 44,
+              "address": 34, "amenities_codes": 24, "payment_plans_json": 40}
     for c, i in idx.items():
         ws.column_dimensions[get_column_letter(i)].width = widths.get(c, 15)
     for c, fmt in (("price_monthly", "#,##0"), ("price_amount", "#,##0"), ("daily_rate", "#,##0"),
@@ -3161,6 +2502,10 @@ def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict, with_text: bo
     s.append(["Flag", "Listings"])
     for k, v in flag_counts({r["id"]: r["flags_list"] for r in rows}).items():
         s.append([k, v])
+    s.append([])
+    s.append(["Governorate", "Listings", "Active"])
+    for row in db.governorate_counts():
+        s.append([safe_text(row[0]), row[1], row[2]])
     s.column_dimensions["A"].width = 28
 
     dd = wb.create_sheet("Data dictionary")
@@ -3169,31 +2514,50 @@ def export_xlsx(db: DB, rows: list[dict], path: Path, stats: dict, with_text: bo
         c.font = Font(bold=True)
     for k, h, t, src, meaning, nulls in _COLS:
         dd.append([_COL_GROUP[k], k, h, t, src, meaning, nulls])
-    for col, w in zip("ABCDEFG", (18, 28, 24, 9, 46, 80, 52)):
+    for col, w in zip("ABCDEFG", (18, 28, 24, 9, 46, 80, 52), strict=True):
         dd.column_dimensions[col].width = w
     dd.freeze_panes = "A2"
     atomic_write(path, lambda p: wb.save(p))
 
 
 # --------------------------------------------------------------------------- commands
+def governorate_url(url: str, name: str) -> str:
+    """`.../for-rent/<type>/` + "North Coast" -> `.../for-rent/<type>/north-coast/` (query string kept)."""
+    slug = re.sub(r"[\s_]+", "-", name.strip().lower())
+    slug = {"greater-cairo": "cairo", "alex": "alexandria"}.get(slug, slug)
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        raise UsageError(f"--governorate {name!r}: expected a region name or URL slug such as cairo or north-coast")
+    if slug == "giza":
+        raise UsageError("--governorate giza: the site files Giza under Greater Cairo; use --governorate cairo, or "
+                         "pass the district URL with --url")
+    p = urlparse(url)
+    seg = [x for x in p.path.split("/") if x]
+    if len(seg) != 3 or not seg[1].startswith("for-"):
+        raise UsageError(f"--governorate needs a source URL without a location (/en/for-rent/<type>/), got {url}")
+    return urlunparse(p._replace(path="/" + "/".join([*seg, slug]) + "/"))
+
+
 def load_sources(args) -> list[str]:
     urls = list(args.url or [])
-    if getattr(args, "url_file", None):
+    if args.url_file:
         urls += [x.strip() for x in Path(args.url_file).read_text(encoding="utf-8").splitlines()
-                 if x.strip() and not x.startswith("#")]
-    params = getattr(args, "param", None)
-    return [source_key(add_params(u, params)) for u in dict.fromkeys(urls or [DEFAULT_URL])]
+                 if x.strip() and not x.strip().startswith("#")]
+    urls = urls or [DEFAULT_URL]
+    listing = [u for u in urls if LISTING_HREF_RE.search(urlparse(u).path)]
+    if listing:
+        raise UsageError("single-listing pages are not supported (the detail-page pipeline was removed). "
+                         "Pass a results URL instead of: " + ", ".join(listing))
+    if args.governorate:
+        urls = [governorate_url(u, name) for u in urls for name in args.governorate]
+    return [source_key(add_params(u, args.param)) for u in dict.fromkeys(urls)]
 
 
 def print_quality(stats: dict):
     n = stats["listings"] or 1
-    pct = lambda k: f"{stats[k]} ({100 * stats[k] / n:.0f}%)"  # noqa: E731
-    res = stats["residential"] or 1
-    log.info("quality: listings=%d active=%d  price=%s  area=%s  type=%s  location=%s  photos=%s  advertiser=%s  "
-             "beds(residential)=%d/%d  baths(residential)=%d/%d  card_only=%d",
+    pct = lambda k: f"{100 * stats[k] / n:.0f}%"  # noqa: E731
+    log.info("listings=%d active=%d  price=%s area=%s type=%s governorate=%s  beds(residential)=%d/%d  card_only=%d",
              stats["listings"], stats["active"], pct("with_price"), pct("with_area"), pct("with_type"),
-             pct("with_location"), pct("with_photo_count"), pct("with_advertiser_name"), stats["residential_with_beds"],
-             res, stats["residential_with_baths"], res, stats["card_only_rows"])
+             pct("with_governorate"), stats["residential_with_beds"], stats["residential"], stats["card_only_rows"])
 
 
 def refresh_flags(db: DB) -> dict[str, int]:
@@ -3209,51 +2573,49 @@ async def cmd_crawl(args, eng: Engine) -> int:
     await eng.ensure_robots([u for s in sources for u in (page_url(s, 1), page_url(s, 2))])
     crawler = Crawler(eng)
     allow_delist = len(sources) == 1 and not args.url_file
+    log.info("%d source(s), max %.2f request(s)/second", len(sources), 1 / eng.limiter.base)
     code = EXIT_OK
-    passes = 1 if all(is_listing_url(s) for s in sources) else max(1, args.passes)
-    for p in range(passes):
-        if p:
-            log.info("=== pass %d of %d ===", p + 1, passes)
-        results = []
-        for s in sources:
-            log.info("crawling %s", s)
-            results.append(await crawler.crawl_source(s, allow_delist))
-        for r in results:
-            rep = r["report"]
-            log.info("source done: stopped: %s | new: %d | in DB: %d | site says: %s | cycle complete: %s | delisted now: %d "
-                     "| payload-vs-card disagreements: %d (price %.2f%%, area %.2f%%) | report: %s",
-                     r["stopped"], r["new"], r["in_db"], r["site_total"], "yes" if r["complete"] else "NO", r["delisted"],
-                     rep["payload_vs_card"]["disagreements_total"], rep["payload_vs_card"]["price_disagree_pct"],
-                     rep["payload_vs_card"]["area_disagree_pct"], r["report_path"])
-            if not r["complete"]:
-                for why in r["incomplete_reasons"]:
-                    log.info("  not complete: %s", why)
-            # coverage advice only when the cycle actually ran to its natural end
-            if r["natural"] and r["site_total"] and r["seen"] < 0.95 * r["site_total"] and not is_listing_url(r["source"]):
-                log.warning("cycle ended naturally but saw only %d of ~%d listings (%.0f%%). Inventory shifts while crawling; "
-                            "run another pass (--passes 2).", r["seen"], r["site_total"], 100 * r["seen"] / r["site_total"])
-            if not r["natural"] and "pagination" in r["stopped"]:
-                log.warning("results ended early. If `probe --deep` shows the site now caps pagination, shard with "
-                            "`areas` + `--url-file` (fallback path, no delisting).")
-            if not r["complete"] and "max-pages" not in r["stopped"]:
-                code = EXIT_INCOMPLETE
-        if not all(r["complete"] for r in results):
-            break
+    results = []
+    for src in sources:
+        log.info("crawling %s", src)
+        results.append(await crawler.crawl_source(src, allow_delist))
+    for r in results:
+        log.info("source done: %s | new %d | complete: %s | delisted %d | report: %s", r["stopped"], r["new"],
+                 "yes" if r["complete"] else "NO", r["delisted"], r["report_path"])
+        if not r["complete"]:
+            for why in r["incomplete_reasons"]:
+                log.warning("  not complete: %s", why)
+            if r["natural"] and not r["page_errors"]:
+                log.warning("  re-running resumes this cycle and skips pages already fetched; add --refresh to take "
+                            "a new snapshot")
+        # coverage advice only when the cycle actually ran to an end of results
+        if r["natural"] and r["site_total"] and r["seen"] < 0.95 * r["site_total"]:
+            if r["stopped"].startswith("repeating ids"):
+                log.warning("results stopped yielding new ids at %.0f%% of the site total: probably a pagination cap. "
+                            "Check with `probe --deep`; crawl narrower sources (--governorate, or `areas` + --url-file).",
+                            100 * r["seen"] / r["site_total"])
+            else:
+                log.warning("cycle ended but saw only %d of ~%d listings. Inventory shifts while crawling; start another "
+                            "with --refresh.", r["seen"], r["site_total"])
+        if not r["natural"] and r["stopped"].startswith("empty page"):
+            log.warning("results ended early. If `probe --deep` shows the site now caps pagination, shard with "
+                        "`areas` + `--url-file` (fallback path, no delisting).")
+        if not r["complete"] and "max-pages" not in r["stopped"]:
+            code = EXIT_INCOMPLETE
     print_quality(eng.db.stats())
     counts = refresh_flags(eng.db)
     log.info("flags: %s", ", ".join(f"{k}={v}" for k, v in counts.items()) or "none")
     return code
 
 
-async def cmd_details(args, eng: Engine) -> int:
-    if args.plan:
-        print(json.dumps(detail_plan(eng.db), indent=2))
-        return EXIT_OK
-    sources = load_sources(args)
-    await eng.ensure_robots([page_url(sources[0], 1), urljoin(sources[0], "/en/listing/1-for-rent-x/")])
-    stats = await DetailRunner(eng).run()
-    log.info("details finished: %s", stats)
-    return EXIT_OK
+def _overlap(ids: set[int], other: set[int]) -> float:
+    return len(ids & other) / len(ids) if ids else 0.0
+
+
+def type_coverage(rows: list[dict]) -> tuple[int, int, dict[str, int]]:
+    """-> (classified, total, unclassified "slug (label)" -> rows) over rows de-duplicated by id."""
+    unique = list({r["id"]: r for r in rows}.values())
+    return sum(r["property_type"] is not None for r in unique), len(unique), unknown_types(unique)
 
 
 async def deep_check(eng: Engine, source: str, pr1: PageParse) -> None:
@@ -3263,134 +2625,127 @@ async def deep_check(eng: Engine, source: str, pr1: PageParse) -> None:
         print("cannot run: page 1 gave no card count or no total")
         return
     last = math.ceil(total / per)
-    pages = sorted({p for p in (2, max(2, last // 4), last // 2, last - 1, last, last + 1) if 2 <= p <= last + 1})
-    first_ids = {c.id for c in pr1.cards}
-    empty_mid, reached_last = [], None
-    for p in pages:
-        r = await eng.fetch(page_url(source, p))
-        pr = parse_listing_page(r.text, page_url(source, p)) if r.status == 200 else PageResult([], None)
-        overlap = len({c.id for c in pr.cards} & first_ids)
-        print(f"page {p}/{last}: HTTP {r.status}  cards={len(pr.cards)}  overlap_with_page1={overlap}")
-        if p < last and not pr.cards:
-            empty_mid.append(p)
-        if p == last:
-            reached_last = bool(pr.cards) and overlap == 0
-    if empty_mid:
-        print(f"VERDICT: pages {empty_mid} are empty before the expected last page -> pagination looks CAPPED.")
-    elif reached_last:
-        print(f"VERDICT: last expected page ({last}) returned fresh listings -> pagination looks uncapped.")
+    pages: dict[int, set[int]] = {1: {c.id for c in pr1.cards}}
+    type_rows = list(pr1.rows)
+
+    async def look(p: int) -> set[int]:
+        if p not in pages:
+            url = page_url(source, p)
+            r = await eng.fetch(url)
+            pp = parse_page(r.text, url) if r.status == 200 else None
+            pages[p] = {c.id for c in pp.cards} if pp else set()
+            if pp and p in (2, 3, last):
+                type_rows.extend(pp.rows)
+        return pages[p]
+
+    wanted = sorted({p for p in (2, 3, last // 2, last - 1, last, last + 1, last + max(10, last // 10)) if p >= 2})
+    repeated: list[int] = []
+    for p in wanted:
+        earlier = set().union(*(ids for q, ids in pages.items() if q < p))
+        ids = await look(p)
+        new = len(ids - earlier)
+        print(f"page {p} (expected last {last}): cards={len(ids)}  not in earlier samples={new}")
+        if ids and p > 3 and _overlap(ids, earlier) >= 0.8:
+            repeated.append(p)
+
+    known, n, unknown = type_coverage(type_rows)
+    print(f"\n=== TYPE COVERAGE (pages 1, 2, 3, {last})\n{known} of {n} listings classified ({100 * known / max(n, 1):.1f}%, "
+          f"target 95%)")
+    print("unclassified:", unknown or "none")
+
+    print("\n=== VERDICT")
+    if any(not pages[p] for p in wanted if p < last):
+        print("empty pages before the expected last page: pagination looks CAPPED.")
+    elif not repeated:
+        print("no sampled page only repeats earlier ones: no cap visible in this sample.")
     else:
-        print("VERDICT: inconclusive; check the numbers above.")
-
-
-def probe_detail(pp: PageParse, r: Fetched, url: str, saved: Path) -> int:
-    """`probe` on a single-listing URL: show the one record, the JSON-LD / payload agreement and the canary."""
-    row = pp.rows[0]
-    print(f"\n=== DETAIL PAGE  {url}\nHTTP {r.status}  {len(r.text):,} bytes  saved: {saved}")
-    print(f"records: {len(pp.rows)}   parse_source: {pp.parse_source}   payload_kind: {row.get('payload_kind')}   "
-          f"JSON-LD listing: {'yes' if pp.detail_ld else 'NO'}   breadcrumbs: {len(pp.crumbs or [])}")
-    for note in pp.notes:
-        print("  note:", note)
-    problems = detail_canary(pp)
-    print("SCHEMA CANARY:", "OK" if not problems else "FAILED\n  - " + "\n  - ".join(problems))
-    print(f"payload vs JSON-LD disagreements: {len(pp.disagreements)}  {pp.disagreements[:6]}")
-    checks = spec_checks(row)
-    print("SPEC CHECKS:")
-    for name, ok in checks:
-        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
-    cols = [c for c, *_ in _COLS]
-    print("\nrecord:")
-    print(json.dumps({k: row.get(k) for k in cols if row.get(k) is not None}, ensure_ascii=False, indent=2, default=str))
-    empty = [c for c in NEW_COL_NAMES if row.get(c) is None]
-    print(f"\nv4 columns left NULL on this record ({len(empty)}): {', '.join(empty) or '-'}")
-    return EXIT_OK if not problems and all(ok for _, ok in checks) else EXIT_STRUCTURE
-
-
-def _origin_of(url: str) -> str:
-    return "{0.scheme}://{0.netloc}".format(urlparse(url))
+        tail = pages[repeated[-1]]
+        low, high = 3, repeated[0]            # first page that mostly shows what the deepest repeating page shows
+        if _overlap(pages[3], tail) < 0.8:
+            while high - low > 1:
+                mid = (low + high) // 2
+                if _overlap(await look(mid), tail) >= 0.8:
+                    high = mid
+                else:
+                    low = mid
+        print(f"pages {repeated} only repeat listings from earlier samples. Repetition seems to start near page {high}: "
+              f"a crawl of this source may reach only about {high * per} of ~{total} listings.\n"
+              "This is a sample, and a shifting sort order can blur it. If it holds, crawl narrower sources "
+              "(--governorate, or `areas` + --url-file) and run `probe --deep` on each.")
 
 
 def rebuild_from_stored(r) -> dict | None:
-    """One listing's parsed columns, rebuilt offline from what its own row stores: raw_json (the payload object),
-    card_html and raw_aux_json (JSON-LD, breadcrumbs and, for enriched rows, the detail payload)."""
+    """One listing's parsed columns, rebuilt offline from its stored raw_json (payload object) and card_html."""
     p = unzjson(r["raw_json"])
     card = parse_card_fragment(zlib.decompress(r["card_html"]).decode("utf-8"), r["id"], r["url"]) if r["card_html"] else None
     if p is None and card is None:
         return None
-    aux = unzjson(r["raw_aux_json"]) or {}
-    origin = _origin_of(r["url"])
-    kind = aux.get("kind") or "list"
-    row, _ = build_row(p, card, origin, ld=aux.get("ld") if kind == "detail" else None,
-                       crumbs=aux.get("crumbs") if kind == "detail" else None, kind=kind)
-    det, prefer = aux_detail_row(aux, origin)
-    return merge_rows(row, det, prefer) if det else row
+    origin = "{0.scheme}://{0.netloc}".format(urlparse(r["url"]))
+    row, _ = build_row(p, card, origin)
+    return row
 
 
 async def cmd_probe(args, eng: Engine) -> int:
     source = load_sources(args)[0]
     outdir = Path(args.samples_dir)
     outdir.mkdir(parents=True, exist_ok=True)
-    listing = is_listing_url(source)
-    await eng.ensure_robots([page_url(source, 1)] if listing else [page_url(source, 1), page_url(source, 2)])
+    await eng.ensure_robots([page_url(source, 1), page_url(source, 2)])
     url = page_url(source, 1)
     r = await eng.fetch(url)
-    saved = outdir / ("detail.html" if listing else "page1.html")
+    saved = outdir / "page1.html"
     saved.write_text(r.text, encoding="utf-8")
-    if listing and r.status != 200:
+    if r.status != 200:
         log.error("HTTP %d for %s", r.status, url)
         return EXIT_ERROR
-    try:
-        pp = parse_page(r.text, url)
-    except PayloadError as e:
-        raise SchemaChanged(f"the detail page carries no decodable listing object: {e}\n"
-                            f"The page was saved to {saved}.") from e
-    if pp.kind == "detail":
-        return probe_detail(pp, r, url, saved)
-    print(f"\n=== LIST PAGE  {url}\nHTTP {r.status}  {len(r.text):,} bytes  saved: {outdir / 'page1.html'}")
+    pp = parse_page(r.text, url)
+    print(f"\n=== LIST PAGE  {url}\nHTTP {r.status}  {len(r.text):,} bytes  saved: {saved}")
     print(f"site total: {pp.total}   cards: {len(pp.cards)}   payload objects: {len(pp.payload.listings) if pp.payload else 0}"
           f"   parsed from: {pp.parse_source}")
     print(f"payload ids == card ids: {pp.id_match}   ld+json ids == card ids: {pp.ld_match}   "
           f"ld+json total: {pp.ld.total if pp.ld else None}")
+    if pp.total and pp.cards:
+        pages = math.ceil(pp.total / len(pp.cards))
+        gap = eng.limiter.base      # includes a robots.txt Crawl-delay, which can be slower than --rps
+        print(f"estimated pages: {pages}   one pass at {gap:.1f}s per request: ~{fmt_eta(pages * 1.18 * gap)}")
     print(f"initialQuery: {pp.payload.query if pp.payload else None}")
     for note in pp.notes:
         print("  note:", note)
+    print("\n=== PAGE SHAPE")
+    for k, v in page_shape(r.text).items():
+        print(f"  {k}: {v}")
     problems = schema_canary(pp)
     print("SCHEMA CANARY:", "OK" if not problems else "FAILED\n  - " + "\n  - ".join(problems))
+    if pp.cards:
+        n = len(pp.cards)
+        print("card parse rate (canary needs >= 80%):", "  ".join(
+            f"{f}={100 * sum(getattr(c, f) is not None for c in pp.cards) / n:.0f}%"
+            for f in ("price_amount", "area_sqm", "location", "title")))
     print(f"payload vs card disagreements on page 1: {len(pp.disagreements)}  {pp.disagreements[:6]}")
     if pp.rows:
-        fields = ["property_type", "price_monthly", "area_sqm", "beds", "baths", "floor", "finish_type", "advertiser_id",
-                  "advertiser_name", "photo_count", "updated_at", "district", "area_name", "posted_date", "furnished", "lat"]
-        print("field coverage on page 1:", {f: sum(x.get(f) is not None for x in pp.rows) for f in fields},
-              f"of {len(pp.rows)}")
-        for row in pp.rows[:3]:
-            print(json.dumps({k: v for k, v in row.items() if k not in ("card_html", "raw_json", "card_text")},
-                             ensure_ascii=False, indent=2, default=str))
-    print("\n=== SORT CONTROL HINTS (open question 1)")
-    for h in sort_hints(r.text) or ["(none found in the HTML or the RSC stream)"]:
-        print(" ", h)
+        fields = ("property_type", "price_monthly", "area_sqm", "beds", "governorate", "district", "area_name")
+        print(f"filled, of {len(pp.rows)} rows:", "  ".join(f"{f}={sum(x[f] is not None for x in pp.rows)}" for f in fields))
+        print("unclassified types:", unknown_types(pp.rows) or "none")
+        print("\n=== SAMPLE ROWS (check the location split before a long crawl)")
+        for row in pp.rows[:5]:
+            print(f"  {row['id']}  {row['property_type']}  {row['price_monthly']} EGP/month  {row['area_sqm']} m2\n"
+                  f"      {row['governorate']!r} / {row['district']!r} / {row['area_name']!r}")
     if args.deep and pp.cards:
         await deep_check(eng, source, pp)
-    detail_url = args.listing_url or (pp.cards[0].url if pp.cards and not args.no_detail else None)
-    if detail_url:
-        dr = await eng.fetch(detail_url)
-        (outdir / "detail.html").write_text(dr.text, encoding="utf-8")
-        print(f"\n=== DETAIL PAGE  {detail_url}\nHTTP {dr.status}  {len(dr.text):,} bytes  saved: {outdir / 'detail.html'}")
-        if dr.status == 200:
-            d = parse_detail(dr.text, detail_url)
-            print(json.dumps({k: v for k, v in d.items() if k != "detail_text"}, ensure_ascii=False, indent=2))
-    print(f"\nTo build real test fixtures: python tools/make_fixtures.py {outdir}/page1.html")
     return EXIT_OK if pp.cards and not problems else EXIT_STRUCTURE
 
 
-_AREA_URL_RE = re.compile(r"/for-rent/property-type/alexandria/[^/?#]+/?$")
+_AREA_URL_RE = re.compile(r"/for-[a-z]+/property-type/[^/?#]+(?:/[^/?#]+)?/?$")   # region or district
 
 
 async def cmd_areas(args, eng: Engine) -> int:
     source = load_sources(args)[0]
     found: dict[str, int] = {}
+    prefix = urlparse(source).path
     for r in eng.db.conn.execute("SELECT district_url u, COUNT(*) n FROM listings WHERE district_url IS NOT NULL GROUP BY district_url"):
-        found[r["u"]] = r["n"]
+        if urlparse(r["u"]).path.startswith(prefix):      # honour --url / --governorate
+            found[r["u"]] = r["n"]
     if not found:
+        await eng.ensure_robots([page_url(source, 1)])
         r = await eng.fetch(page_url(source, 1))
         for a in HTMLParser(r.text).css("a[href*='/for-rent/']"):
             h = a.attributes.get("href") or ""
@@ -3399,95 +2754,52 @@ async def cmd_areas(args, eng: Engine) -> int:
             u = urljoin(source, h)
             if _AREA_URL_RE.search(u):
                 found.setdefault(u, 0)
-    for u, n in sorted(found.items(), key=lambda kv: -kv[1]):
+    for u, _ in sorted(found.items(), key=lambda kv: -kv[1]):
         print(u)
-    log.info("%d district URL(s). Fallback only: pagination is uncapped on the live site. Sharded runs never delist.", len(found))
+    log.info("%d area URL(s). Fallback for a pagination cap (check with `probe --deep`). Multi-source runs never delist.",
+             len(found))
     return EXIT_OK if found else EXIT_ERROR
 
 
-def _reparse_detail_page(db: DB, pp: PageParse) -> bool:
-    """A stored detail page -> the existing row of that listing. Detail-primary rows are rebuilt from the page itself.
-    A results-page row that was enriched from this page is rebuilt from its own stored payload and then merged again."""
-    row = pp.rows[0]
-    ex = db.conn.execute("SELECT id, url, card_html, raw_json, raw_aux_json FROM listings WHERE id=?", (row["id"],)).fetchone()
-    if ex is None:
-        return False
-    aux = unzjson(ex["raw_aux_json"]) or {}
-    base = None
-    if ex["raw_json"] is not None and aux.get("kind") != "detail":
-        base = rebuild_from_stored({**dict(ex), "raw_aux_json": None})
-    if base is None:
-        db.update_parse_cols(row, blobs=True)
-        return True
-    db.update_parse_cols({**merge_rows(base, row, bool(aux.get("prefer_detail"))), "id": row["id"]})
-    new_aux = {**aux, "ld": pp.detail_ld, "crumbs": pp.crumbs, "detail_listing": pp.payload.listings[0]}
-    db.conn.execute("UPDATE listings SET raw_aux_json=? WHERE id=?", (zjson(scrub_payload(new_aux)), row["id"]))
-    return True
-
-
 def cmd_reparse(args, db: DB) -> int:
-    """Rebuild every parsed column offline. `pages` re-reads raw_pages (results pages and detail pages alike);
-    `listings` rebuilds each row from its stored raw_json + card_html + raw_aux_json; `details` re-maps stored detail
-    text. Crawl-state columns are never touched."""
+    """Rebuild parsed columns offline. `pages` re-reads the stored results pages; the other choices rebuild each
+    remaining row from its stored raw_json + card_html. Crawl-state columns are never touched."""
     what = args.what
-    n = 0
+    keep = db.v4_detail_ids()
     done: set[int] = set()
-    pages = db.conn.execute("SELECT source, page, html FROM raw_pages ORDER BY source, page").fetchall()
-    if what in ("pages", "all") and pages:
-        agree = {"pages": 0, "detail_pages": 0, "payload": 0, "card_fallback": 0, "disagreements": 0, "unparsable": 0}
-        for r in pages:
-            html = gzip.decompress(r["html"]).decode("utf-8")
-            purl = page_url(r["source"], r["page"])
-            try:
-                pp = parse_page(html, purl)
-            except PayloadError as e:
-                agree["unparsable"] += 1
-                log.warning("stored page %s/%s no longer parses: %s", r["source"], r["page"], e)
-                continue
-            agree["pages"] += 1
-            agree["disagreements"] += len(pp.disagreements)
-            if pp.kind == "detail":
-                agree["detail_pages"] += 1
-                if _reparse_detail_page(db, pp):
-                    n += 1
-                    done.add(pp.rows[0]["id"])
-                continue
-            agree["payload" if pp.parse_source == "payload" else "card_fallback"] += 1
-            for row in pp.rows:
-                ex = db.conn.execute("SELECT raw_aux_json FROM listings WHERE id=?", (row["id"],)).fetchone()
-                if ex is None:
+    pages = db.conn.execute("SELECT source, page FROM raw_pages ORDER BY source, page").fetchall()
+    if what in ("pages", "all"):
+        for ref in pages:
+            if LISTING_HREF_RE.search(urlparse(ref["source"]).path):
+                continue                                            # a detail page stored by v4
+            blob = db.conn.execute("SELECT html FROM raw_pages WHERE source=? AND page=?",
+                                   (ref["source"], ref["page"])).fetchone()["html"]
+            for row in parse_page(gzip.decompress(blob).decode("utf-8"), page_url(ref["source"], ref["page"])).rows:
+                current = db.conn.execute("SELECT source FROM listings WHERE id=?", (row["id"],)).fetchone()
+                # only the page of the row's latest source: another source's stored page may be older than the row
+                if current is None or current["source"] != ref["source"] or row["id"] in keep:
                     continue
-                det, prefer = aux_detail_row(unzjson(ex["raw_aux_json"]), _origin_of(purl))
-                if det:                                    # keep what an earlier detail pass added to this row
-                    row = merge_rows(row, det, prefer)
-                db.update_parse_cols(row, blobs=True)
-                n += 1
+                db.update_parse_cols(row)
+                db.conn.execute("UPDATE listings SET card_html=COALESCE(?,card_html), raw_json=COALESCE(?,raw_json) "
+                                "WHERE id=?", (row.get("card_html"), row.get("raw_json"), row["id"]))
                 done.add(row["id"])
-            log.debug("page %s/%s: %s ids_match=%s ld_match=%s disagree=%d", r["source"], r["page"], pp.parse_source,
-                      pp.id_match, pp.ld_match, len(pp.disagreements))
-        log.info("re-parsed %d listing(s) from %d stored page(s): %s", n, agree["pages"], agree)
-    if what in ("listings", "payload", "cards") or what == "all" or (what == "pages" and not pages):
+        log.info("re-parsed %d listing(s) from %d stored page(s)", len(done), len(pages))
+    if what != "pages" or not pages:
         if what == "pages":
             log.warning("no raw pages stored (crawl with --save-raw); falling back to per-listing data")
         m = 0
-        for r in db.conn.execute("SELECT id, url, card_html, raw_json, raw_aux_json FROM listings").fetchall():
-            if r["id"] in done:
+        for lid in [r[0] for r in db.conn.execute("SELECT id FROM listings")]:
+            if lid in done or lid in keep:
                 continue
-            row = rebuild_from_stored(r)
+            row = rebuild_from_stored(db.conn.execute(
+                "SELECT id, url, card_html, raw_json FROM listings WHERE id=?", (lid,)).fetchone())
             if row is None:
                 continue
-            db.update_parse_cols(row, blobs=False)
+            db.update_parse_cols(row)
             m += 1
-        n += m
-        log.info("re-parsed %d listing(s) from stored raw_json + card_html + raw_aux_json", m)
-    if what in ("details", "all"):
-        m = 0
-        for r in db.conn.execute("SELECT id, detail_text FROM listings WHERE detail_text IS NOT NULL").fetchall():
-            d = reparse_detail_from_text(zlib.decompress(r["detail_text"]).decode("utf-8"))
-            if d:
-                db.conn.execute(f"UPDATE listings SET {', '.join(f'{k}=?' for k in d)} WHERE id=?", [*d.values(), r["id"]])
-                m += 1
-        log.info("re-parsed %d detail text(s) (text-based pairs only)", m)
+        log.info("re-parsed %d listing(s) from stored raw_json + card_html", m)
+    if keep:
+        log.warning("%d row(s) with v4 detail-page data were left untouched", len(keep))
     db.commit()
     counts = refresh_flags(db)
     print_quality(db.stats())
@@ -3511,11 +2823,16 @@ def cmd_validate(args, db: DB) -> int:
     print("  " + "  ".join(f"{h:>14s}" if i else f"{h:20s}" for i, h in enumerate(hdr)))
     for t, d in cov.items():
         print("  " + f"{t:20s}" + "  ".join(f"{d[h]:>14}" for h in hdr[1:]))
-    unknown = Counter(r["property_type_raw"] for r in rows if r["property_type"] is None and r.get("property_type_raw"))
+    print("\ncoverage by governorate (% non-null; coords exclude shared points):")
+    gcov = coverage_by_governorate(rows)
+    print(f"  {'governorate':24s}{'n':>9s}{'price':>9s}{'area':>9s}{'type':>9s}")
+    for name, d in gcov.items():
+        print(f"  {name:24s}{d['n']:>9}{d['price']:>9}{d['area']:>9}{d['type']:>9}")
+    unknown = unknown_types(rows)
     if unknown:
-        print("\nunknown property slugs (add them to RESIDENTIAL_TYPES / NON_RESIDENTIAL_TYPES if legitimate):")
-        for s, c in unknown.most_common():
-            print(f"  {s!r}: {c}")
+        print("\nunclassified property slugs, with the site's label (add real types to _TYPE_ALIASES, then `reparse`):")
+        for s, c in unknown.items():
+            print(f"  {s}: {c}")
     dis = db.conn.execute("SELECT field, COUNT(*) c FROM disagreements WHERE run_id=(SELECT MAX(run_id) FROM disagreements) GROUP BY field").fetchall()
     if dis:
         print("\npayload vs card disagreements (latest run with any): " + ", ".join(f"{d['field']}={d['c']}" for d in dis))
@@ -3542,9 +2859,13 @@ def cmd_diff(args, db: DB) -> int:
         log.error("need two complete crawl runs (have %d). Pass --from and --to run ids explicitly if you want others.", len(done))
         return EXIT_ERROR
     q = db.conn.execute
-    new = q("SELECT id,url,title,property_type,price_monthly,district FROM listings WHERE first_seen_run>? AND first_seen_run<=?", (a, b)).fetchall()
-    gone = q("SELECT id,url,title,property_type,price_monthly,district FROM listings WHERE delisted_run>? AND delisted_run<=?", (a, b)).fetchall()
-    chg = q("""SELECT n.id, l.url, l.title, o.price_monthly old_p, n.price_monthly new_p, o.price_period old_period, n.price_period new_period
+    srcs = {r["source"] for r in q("SELECT source FROM runs WHERE id IN (?,?)", (a, b))}
+    if len(srcs) > 1:
+        log.warning("runs #%d and #%d crawled different sources (%s); the comparison is not like for like", a, b,
+                    ", ".join(sorted(str(x) for x in srcs)))
+    new = q("SELECT id,url,title,property_type,price_monthly,governorate,district FROM listings WHERE first_seen_run>? AND first_seen_run<=?", (a, b)).fetchall()
+    gone = q("SELECT id,url,title,property_type,price_monthly,governorate,district FROM listings WHERE delisted_run>? AND delisted_run<=?", (a, b)).fetchall()
+    chg = q("""SELECT n.id, l.url, l.title, l.governorate, l.district, o.price_monthly old_p, n.price_monthly new_p, o.price_period old_period, n.price_period new_period
                FROM price_history n JOIN listings l ON l.id=n.id
                JOIN price_history o ON o.id=n.id AND o.rowid=(SELECT MAX(rowid) FROM price_history x WHERE x.id=n.id AND x.rowid<n.rowid)
                WHERE n.run_id>? AND n.run_id<=?""", (a, b)).fetchall()
@@ -3554,13 +2875,14 @@ def cmd_diff(args, db: DB) -> int:
         def w(p: Path):
             with open(p, "w", newline="", encoding="utf-8-sig") as f:
                 wr = csv.writer(f)
-                wr.writerow(["change", "id", "url", "title", "type", "district", "price_monthly", "old_price", "new_price"])
+                wr.writerow(["change", "id", "url", "title", "type", "governorate", "district", "price_monthly", "old_price", "new_price"])
                 for r in new:
-                    wr.writerow(["new", r["id"], r["url"], safe_text(r["title"]), r["property_type"], r["district"], r["price_monthly"], "", ""])
+                    wr.writerow(["new", r["id"], r["url"], safe_text(r["title"]), r["property_type"], safe_text(r["governorate"]), safe_text(r["district"]), r["price_monthly"], "", ""])
                 for r in gone:
-                    wr.writerow(["delisted", r["id"], r["url"], safe_text(r["title"]), r["property_type"], r["district"], r["price_monthly"], "", ""])
+                    wr.writerow(["delisted", r["id"], r["url"], safe_text(r["title"]), r["property_type"], safe_text(r["governorate"]), safe_text(r["district"]), r["price_monthly"], "", ""])
                 for r in chg:
-                    wr.writerow(["price", r["id"], r["url"], safe_text(r["title"]), "", "", "", r["old_p"], r["new_p"]])
+                    wr.writerow(["price", r["id"], r["url"], safe_text(r["title"]), "", safe_text(r["governorate"]),
+                                 safe_text(r["district"]), "", r["old_p"], r["new_p"]])
         atomic_write(Path(args.out), w)
         log.info("wrote %s", args.out)
     else:
@@ -3573,7 +2895,7 @@ def cmd_diff(args, db: DB) -> int:
 
 
 def cmd_export(args, db: DB) -> int:
-    rows = load_rows(db, args.with_text)
+    rows = load_rows(db)
     if not rows:
         log.error("no listings in the database; run `crawl` first")
         return EXIT_ERROR
@@ -3585,29 +2907,41 @@ def cmd_export(args, db: DB) -> int:
     for f in fmts:
         path = base.with_suffix(f".{f}")
         if f == "csv":
-            export_csv(rows, path, args.with_text)
+            export_csv(rows, path)
         elif f == "jsonl":
             export_jsonl(rows, path)
         elif f == "parquet":
             export_parquet(rows, path)
         else:
-            export_xlsx(db, rows, path, stats, args.with_text)
+            export_xlsx(db, rows, path, stats)
         log.info("wrote %s (%d rows)", path, len(rows))
     print_quality(stats)
     return EXIT_OK
 
 
 def cmd_status(args, db: DB) -> int:
-    print(json.dumps(db.stats(), indent=2))
-    for r in db.conn.execute("SELECT source, COUNT(*) c, MAX(fetched_at) last FROM pages GROUP BY source"):
-        print(f"source: {r['source']}\n  pages in current cycle: {r['c']}  last fetch: {r['last']}  site total: {db.meta_get('total:' + r['source'])}")
-    print("recent runs:")
-    for r in db.conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 6"):
-        print(f"  #{r['id']} {r['kind']:7s} {r['status']:11s} complete={r['complete']} seen={r['seen']} started={r['started_at']} "
-              f"new={r['new_listings']} stopped={r['stopped_reason']}")
     s = db.stats()
-    if s["detail_pending"]:
-        print(f"detail pages pending: {s['detail_pending']}  (`details --plan` shows what is actually missing)")
+    print(f"listings: {s['listings']}  active: {s['active']}  delisted: {s['delisted']}  price changes: {s['price_changes']}")
+    for r in db.conn.execute("SELECT source, SUM(status='ok') ok, SUM(status='error') err, MAX(fetched_at) last "
+                             "FROM pages GROUP BY source"):
+        total, per = (int(db.meta_get(f"{k}:{r['source']}") or 0) for k in ("total", "per_page"))
+        print(f"{r['source']}\n  current cycle: {r['ok']} pages ok of ~{math.ceil(total / per) if total and per else '?'}, "
+              f"{r['err']} errors, last fetch {r['last']}")
+    print("recent runs:")
+    for r in db.conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 5"):
+        print(f"  #{r['id']} {r['status']:11s} complete={r['complete']} seen={r['seen']} new={r['new_listings']} "
+              f"started={r['started_at']} stopped={r['stopped_reason']}")
+    last = db.conn.execute("SELECT * FROM runs WHERE kind='crawl' ORDER BY id DESC LIMIT 1").fetchone()
+    if last and not last["complete"]:
+        info = json.loads(last["stats_json"]) if last["stats_json"] else {}
+        print(f"\nrun #{last['id']} is not complete (stopped: {last['stopped_reason']}):")
+        for why in info.get("incomplete_reasons") or ["not finalised (still running, or interrupted)"]:
+            print(f"  - {why}")
+    counts = db.governorate_counts()
+    if counts:
+        print(f"\n{'governorate':24s}{'rows':>9s}{'active':>9s}")
+        for name, n, active in counts:
+            print(f"{name:24s}{n:>9}{active:>9}")
     return EXIT_OK
 
 
@@ -3615,19 +2949,25 @@ def cmd_status(args, db: DB) -> int:
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default=DEFAULT_DB, help="SQLite file (default: %(default)s)")
-    common.add_argument("--url", action="append", help="results URL (repeatable). Default: the Alexandria for-rent URL")
+    common.add_argument("--url", action="append", help=f"results URL (repeatable). Default: all Egypt, {DEFAULT_URL}")
+    common.add_argument("--governorate", action="append", metavar="NAME",
+                        help="narrow each results URL to a region (repeatable), e.g. cairo, alexandria, north-coast, red-sea")
     common.add_argument("--url-file", help="text file with one results URL per line (sharding fallback; such runs never delist)")
     common.add_argument("--param", action="append", metavar="KEY=VALUE",
-                        help="extra query parameter added to every results URL (e.g. a sort parameter found by `probe`)")
-    common.add_argument("--rps", type=float, default=1.0, help="max requests/second overall (default 1.0; do not raise)")
-    common.add_argument("--concurrency", type=int, default=3, help="parallel workers for `details` (rps stays global)")
+                        help="extra query parameter added to every results URL (e.g. a sort parameter)")
+    common.add_argument("--rps", type=float, default=DEFAULT_RPS,
+                        help="max requests/second overall (default %(default)s; do not raise)")
     common.add_argument("--timeout", type=float, default=30.0)
     common.add_argument("--max-retries", type=int, default=5)
     common.add_argument("--backoff-base", type=float, default=2.0, help="seconds, doubles per retry")
     common.add_argument("--block-limit", type=int, default=4, help="stop after N consecutive blocked responses")
-    common.add_argument("--user-agent", default=DEFAULT_UA)
+    common.add_argument("--fetcher", choices=TRANSPORTS, default="curl",
+                        help="network transport (default %(default)s); never switched automatically")
+    common.add_argument("--impersonate", default="chrome", help="--fetcher curl: browser profile (default %(default)s)")
+    common.add_argument("--challenge-wait", type=float, default=30.0,
+                        help="--fetcher playwright: seconds a JavaScript challenge gets to clear (default %(default)s)")
+    common.add_argument("--user-agent", help="override the User-Agent (default: the transport's own)")
     common.add_argument("--proxy", help="plain HTTP(S) proxy for your own network setup. No rotation is built in")
-    common.add_argument("--fetcher", choices=["httpx", "playwright"], default="httpx")
     common.add_argument("--log-file", default="aqarmap_scraper.log")
     common.add_argument("--log-json", action="store_true", help="write JSON lines (to the log file and stderr)")
     common.add_argument("--runs-dir", default="runs", help="where crawl run reports (runs/<id>.json) are written")
@@ -3638,35 +2978,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("probe", parents=[common], help="fetch page 1 + one detail page, run the schema canary, save HTML")
-    sp.add_argument("--listing-url", help="specific listing URL to test instead of the first card")
-    sp.add_argument("--no-detail", action="store_true")
+    sp = sub.add_parser("probe", parents=[common], help="fetch page 1, run the schema canary, show the location split, save HTML")
+    sp.add_argument("--diagnose", action="store_true",
+                    help="only request robots.txt once with each transport and say what kind of block it is")
     sp.add_argument("--deep", action="store_true", help="also fetch deep pages (up to the last) to test for a pagination cap")
 
     sp = sub.add_parser("crawl", parents=[common], help="result pages -> listings (payload first, cards cross-checked)")
-    sp.add_argument("--max-pages", type=int, default=1000, help="hard cap per source (use 3 for a smoke test)")
+    sp.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES,
+                    help="hard cap per source (default %(default)s; use 3 for a smoke test)")
     sp.add_argument("--refresh", action="store_true",
                     help="discard an UNFINISHED cycle and start a new snapshot (a finished cycle always starts fresh anyway)")
-    sp.add_argument("--passes", type=int, default=2,
-                    help="full cycles back to back (default 2: a ranked, shifting sort order can skip listings in one pass)")
+    sp.add_argument("--stop-after-repeat", type=int, default=DEFAULT_STOP_AFTER_REPEAT, metavar="N",
+                    help="end a cycle after N consecutive pages with no unseen listing id (default %(default)s; 0 = off)")
     sp.add_argument("--delist-after", type=int, default=2,
                     help="mark a listing inactive after N consecutive COMPLETE cycles that missed it (default 2)")
     sp.add_argument("--save-raw", action=argparse.BooleanOptionalAction, default=True,
                     help="store each list page gzipped in raw_pages so parser changes are an offline `reparse` (default on)")
 
-    sp = sub.add_parser("details", parents=[common], help="listing pages -> detail_* columns, only for missing fields")
-    sp.add_argument("--plan", action="store_true", help="print which fields the payload left empty and the cost; fetch nothing")
-    sp.add_argument("--fields", help="only listings still missing one of: posted_date,furnished,coords,payment,jsonld,amenities,plans,translations "
-                         "(a listing fetched by an older version needs --redo as well)")
-    sp.add_argument("--limit", type=int, help="only process N listings (smoke test)")
-    sp.add_argument("--retry-errors", action="store_true")
-    sp.add_argument("--redo", action="store_true", help="re-fetch every active listing, even finished ones")
-
     sp = sub.add_parser("reparse", parents=[common], help="rebuild parsed columns offline (no network)")
-    sp.add_argument("--what", choices=["all", "pages", "listings", "payload", "cards", "details"], default="all",
+    sp.add_argument("--what", choices=["all", "pages", "listings", "payload", "cards"], default="all",
                     help="pages = from raw_pages HTML; listings/payload/cards = from stored raw_json + card_html")
 
-    sp = sub.add_parser("validate", parents=[common], help="data-quality flags and coverage by property type")
+    sp = sub.add_parser("validate", parents=[common], help="data-quality flags, coverage by property type and governorate")
     sp.add_argument("--out", help="write flagged listings to this CSV")
 
     sp = sub.add_parser("diff", parents=[common], help="new / delisted / price-changed listings between two crawl runs")
@@ -3676,12 +3009,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("export", parents=[common], help="write csv/xlsx/jsonl/parquet (atomic)")
     sp.add_argument("--format", choices=["csv", "xlsx", "jsonl", "parquet", "all"], default="all")
-    sp.add_argument("--out", default="aqarmap_alexandria_rent", help="output path without extension")
-    sp.add_argument("--with-text", action="store_true", help="include the stored detail-page text column")
+    sp.add_argument("--out", default="aqarmap_egypt_rent", help="output path without extension")
     sp.add_argument("--active-only", action="store_true", help="skip listings marked delisted")
 
     sub.add_parser("status", parents=[common], help="progress, runs and data quality")
-    sub.add_parser("areas", parents=[common], help="list district URLs for sharding (fallback only)")
+    sub.add_parser("areas", parents=[common], help="list region / district URLs for sharding (fallback only)")
     return p
 
 
@@ -3700,14 +3032,16 @@ def setup_logging(verbose: bool, log_file: str | None, log_json: bool = False):
     for h in handlers:
         h.setFormatter(fmt)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers, force=True)
-    for noisy in ("httpx", "httpcore", "hpack"):
+    for noisy in ("httpx", "httpcore", "hpack", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 async def run_async(args, db: DB) -> int:
+    if args.cmd == "probe" and args.diagnose:
+        return await diagnose_transports(args)
     eng = Engine(args, db)
     try:
-        handler = {"crawl": cmd_crawl, "details": cmd_details, "probe": cmd_probe, "areas": cmd_areas}[args.cmd]
+        handler = {"crawl": cmd_crawl, "probe": cmd_probe, "areas": cmd_areas}[args.cmd]
         return await handler(args, eng)
     finally:
         db.commit()
@@ -3717,19 +3051,30 @@ async def run_async(args, db: DB) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     setup_logging(args.verbose, args.log_file, args.log_json)
-    db = DB(args.db)
+    if args.rps <= 0:
+        log.error("--rps must be greater than 0")
+        return EXIT_ERROR
+    Path(args.db).parent.mkdir(parents=True, exist_ok=True)
+    db = None
     try:
+        db = DB(args.db)
         sync = {"export": cmd_export, "status": cmd_status, "reparse": cmd_reparse, "validate": cmd_validate, "diff": cmd_diff}
         if args.cmd in sync:
             return sync[args.cmd](args, db)
         return asyncio.run(run_async(args, db))
+    except UsageError as e:
+        log.error("%s", e)
+        return EXIT_ERROR
     except RobotsDisallowed as e:
         log.error("%s", e)
         return EXIT_ROBOTS
+    except MissingDependency as e:
+        log.error("%s", e)
+        return EXIT_DEPS
     except BlockedError as e:
         log.error("BLOCKED: %s", e)
-        log.error("Progress is saved. Wait and re-run (it resumes) or lower --rps (try 0.3). If the site keeps blocking, "
-                  "ask them for a data feed instead of escalating.")
+        log.error("Progress is saved. `probe --diagnose` shows what kind of block this is. Wait and re-run (it resumes) "
+                  "or lower --rps (try 0.3). If the site keeps blocking, ask them for a data feed instead of escalating.")
         return EXIT_BLOCKED
     except SchemaChanged as e:
         log.error("STRUCTURE CHANGED: %s", e)
@@ -3744,7 +3089,8 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("interrupted; progress is saved, re-run the same command to resume")
         return 130
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 if __name__ == "__main__":
