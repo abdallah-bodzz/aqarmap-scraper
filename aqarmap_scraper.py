@@ -1839,34 +1839,46 @@ TRANSPORTS = ("curl", "playwright", "httpx")
 
 
 async def diagnose_transports(args) -> int:
-    """Minimal repro of the block: one robots.txt request per transport, nothing else."""
-    url = f"https://{HOST}/robots.txt"
+    """Minimal repro of the block: per transport, one robots.txt request and one results-page request.
+    robots.txt alone is not enough: a site can serve it and still challenge the pages."""
+    targets = [("robots.txt", f"https://{HOST}/robots.txt"), ("results page", (args.url or [DEFAULT_URL])[0])]
     ok: dict[str, bool] = {}
     seen: dict[str, Fetched] = {}
     untested: list[str] = []
     for name in ("httpx", "curl", "playwright"):
-        print(f"\n=== {name}  GET {url}")
-        fetcher = None
-        try:
-            fetcher = Fetcher(args, name)
-            r = await fetcher.get(url, check_url)
-        except (MissingDependency, TransportFailure) as e:
-            print(f"  NOT TESTED: {e}")
-            untested.append(name)
+        results = []
+        for label, url in targets:
+            print(f"\n=== {name}  GET {url}   ({label})")
+            fetcher = None
+            try:
+                fetcher = Fetcher(args, name)
+                r = await fetcher.get(url, check_url)
+            except (MissingDependency, TransportFailure) as e:
+                print(f"  NOT TESTED: {e}")
+                untested.append(name)
+                break
+            finally:
+                if fetcher is not None:
+                    await fetcher.close()
+            kind = challenge_kind(r)
+            good = (r.status == 404 or (r.status == 200 and kind is None and "user-agent" in r.text.lower())) \
+                if label == "robots.txt" else (r.status == 200 and kind is None)
+            results.append(good)
+            if not good or label != "robots.txt":
+                seen[name] = r
+            else:
+                seen.setdefault(name, r)
+            print(f"  HTTP {r.status}  chars={len(r.text)}  challenge={kind}  js_challenge_met={r.challenge_seen}")
+            for h in ("server", "via", "content-type", "x-amzn-waf-action", "x-amz-cf-id", "cf-ray", "cf-mitigated",
+                      "x-datadome", "x-iinfo", "retry-after"):
+                if h in r.headers:
+                    print(f"  {h}: {r.headers[h][:120]}")
+            print(f"  body: {squash(r.text[:300])[:200]!r}")
+            await asyncio.sleep(max(3.0, 1.0 / args.rps))
+        else:
+            ok[name] = all(results)
             continue
-        finally:
-            if fetcher is not None:
-                await fetcher.close()
-        seen[name] = r
-        kind = challenge_kind(r)
-        ok[name] = r.status == 404 or (r.status == 200 and kind is None and "user-agent" in r.text.lower())
-        print(f"  HTTP {r.status}  chars={len(r.text)}  challenge={kind}  js_challenge_met={r.challenge_seen}")
-        for h in ("server", "via", "content-type", "x-amzn-waf-action", "x-amz-cf-id", "cf-ray", "cf-mitigated",
-                  "x-datadome", "x-iinfo", "retry-after"):
-            if h in r.headers:
-                print(f"  {h}: {r.headers[h][:120]}")
-        print(f"  body: {squash(r.text[:300])[:200]!r}")
-        await asyncio.sleep(max(3.0, 1.0 / args.rps))
+        ok[name] = False
 
     print("\n=== VERDICT")
     if ok.get("httpx"):
@@ -1879,6 +1891,9 @@ async def diagnose_transports(args) -> int:
         print(f"only Chromium is accepted ({how}): use --fetcher playwright.")
     elif any(challenge_kind(r) == "captcha" for r in seen.values()):
         print("the site demands a CAPTCHA. This tool does not solve them; stop and ask Aqarmap for access or a feed.")
+    elif any(r.status == 202 or challenge_kind(r) == "js-challenge" for r in seen.values()):
+        print("robots.txt may load, but results pages are met with a JavaScript challenge that no tested transport clears.\n"
+              "This tool does not defeat challenges. Wait and retry later at a lower --rps, or ask Aqarmap for a data feed.")
     else:
         print("no tested transport was accepted. This is more than a TLS fingerprint check (address reputation, region "
               "or headless detection).\nThis tool goes no further: ask Aqarmap for permission or a data feed.")

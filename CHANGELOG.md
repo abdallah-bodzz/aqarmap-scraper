@@ -41,6 +41,9 @@ listings, and every `stopped_reason` says how much of the site was covered.
   `duplex`, plus non-residential `kindergarten` and `corporate-branch`.
 - **Site label fallback.** An unmapped slug is classified by the site's English type label
   when that label is a known type. Run `reparse` once to backfill.
+- **`probe --diagnose` tests the results page as well as `robots.txt`.** A site can serve
+  `robots.txt` and still challenge the pages (seen live on 2026-12-06: curl got 200 on
+  `robots.txt` and HTTP 202 `js-challenge` on the results page).
 - **Offline tests** that drive the command line against a fake site.
 
 ### Changed

@@ -78,7 +78,7 @@ python aqarmap_scraper.py probe --diagnose
   - `TYPE COVERAGE` over pages 1, 2, 3 and the expected last page, with the union of unclassified slugs. The target is 95%;
   - a `VERDICT`: no cap visible, or a cap (empty pages early, or pages that only repeat earlier ones, with an estimate of where repetition starts).
 - A deep page that adds nothing new matters. It means a crawl of that source cannot reach the whole site total. Shard with `--governorate` and probe each one.
-- `--diagnose` requests robots.txt once per transport, prints status and headers, and gives a verdict. See [Transport troubleshooting](#transport-troubleshooting).
+- `--diagnose` requests robots.txt and the results page once per transport, prints status and headers, and gives a verdict. See [Transport troubleshooting](#transport-troubleshooting).
 - Failure: exit 5 with the problems under `SCHEMA CANARY: FAILED`. Exit 3 if blocked.
 
 ## crawl
@@ -184,6 +184,7 @@ On 2026-12-05 `httpx` and headless Chromium got HTTP 403 and `curl_cffi` got 200
 | httpx refused, curl_cffi accepted | Keep the default. Done. If crawls still fail, wait and retry at a lower `--rps` |
 | Only Chromium accepted | `pip install playwright`, `playwright install chromium`, then use `--fetcher playwright` |
 | CAPTCHA demanded | Stop. This tool does not solve CAPTCHAs. Ask Aqarmap for access or a data feed |
+| Pages answer HTTP 202 `js-challenge` on every transport | The site is challenging the pages. Do not retry in a loop: wait hours, then re-run at `--rps 0.3`. If it persists, ask Aqarmap for a feed |
 | Nothing accepted | Stop. Ask Aqarmap for permission or a data feed |
 | httpx accepted | The block was temporary or tied to your earlier address |
 

@@ -127,3 +127,16 @@ def test_diagnose_reports_the_accepted_transport(mod, monkeypatch, cli, capsys):
     monkeypatch.setattr(mod.asyncio, "sleep", lambda s, _real=mod.asyncio.sleep: _real(0))
     assert cli("probe", "--diagnose") == 0
     assert "Keep the default --fetcher curl" in capsys.readouterr().out
+
+
+def test_diagnose_does_not_trust_robots_alone(mod, monkeypatch, cli, capsys):
+    async def get(self, url, guard):
+        if url.endswith("/robots.txt") and self.transport == "curl":
+            return mod.Fetched(200, "User-agent: *\n", url)
+        return mod.Fetched(202, "", url, headers={"x-amzn-waf-action": "challenge"})
+
+    monkeypatch.setattr(mod.Fetcher, "get", get)
+    monkeypatch.setattr(mod.asyncio, "sleep", lambda s, _real=mod.asyncio.sleep: _real(0))
+    assert cli("probe", "--diagnose") == 3
+    out = capsys.readouterr().out
+    assert "Keep the default" not in out and "JavaScript challenge" in out
