@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-    Runs the first-time pipeline for aqarmap_scraper.py, in order, from the repo root.
+    Runs the first-run pipeline for aqarmap_scraper.py, in order, from the repo root.
 
 .DESCRIPTION
-    probe -> crawl -> reparse -> details -> validate -> export.
+    probe --deep -> crawl -> reparse -> status -> validate -> export.
+    If the probe fails, probe --diagnose runs and the script stops.
     The database and exports go to data/. Saved HTML goes to samples/.
     Nothing here deletes files. If the database already exists the steps run against it.
 
@@ -14,18 +15,16 @@
     .\scripts\run_full_pipeline.ps1 -DryRun
 
 .EXAMPLE
-    .\scripts\run_full_pipeline.ps1 -Rps 0.5 -MaxPages 3
+    .\scripts\run_full_pipeline.ps1 -Governorate cairo -MaxPages 10
 #>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
     [string]$Python = "python",
     [string]$Db = "data/aqarmap.db",
-    [string]$DetailUrl = "https://aqarmap.com.eg/en/listing/7416775-for-rent-alexandria-el-mandara-alex-el-mandara-bahri-sidi-kamal-st/",
-    [string]$ResultsUrl = "https://aqarmap.com.eg/en/for-rent/property-type/alexandria/",
+    [string]$Governorate = "alexandria",
     [double]$Rps = 0.5,
-    [int]$MaxPages = 3,
-    [int]$DetailLimit = 5
+    [int]$MaxPages = 3
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,7 +32,7 @@ $ErrorActionPreference = "Stop"
 # All paths are relative to the repo root, whatever folder the script is started from.
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
-New-Item -ItemType Directory -Force -Path "data", "samples" | Out-Null
+if (-not $DryRun) { New-Item -ItemType Directory -Force -Path "data", "samples" | Out-Null }
 
 function Invoke-Step {
     param(
@@ -41,10 +40,9 @@ function Invoke-Step {
         [string[]]$StepArgs,
         [int[]]$AllowedExit = @(0)
     )
-    $line = "$Python aqarmap_scraper.py " + ($StepArgs -join " ")
     Write-Host ""
     Write-Host "== $Name"
-    Write-Host "   $line"
+    Write-Host ("   $Python aqarmap_scraper.py " + ($StepArgs -join " "))
     if ($DryRun) { return }
     & $Python aqarmap_scraper.py @StepArgs
     $code = $LASTEXITCODE
@@ -54,30 +52,26 @@ function Invoke-Step {
     Write-Host "   exit code $code"
 }
 
-# 1. Proves: the detail page still has a decodable listing object and both JSON-LD blocks,
-#    and the parsed record passes the spec checks. Writes nothing to the database. Exit 5 means the page changed.
-Invoke-Step -Name "probe detail page" -StepArgs @("probe", "--db", $Db, "--url", $DetailUrl, "--rps", "$Rps")
+$net = @("--rps", "$Rps", "--governorate", $Governorate)
 
-# 2. Proves: the results page canary passes and rows land in the database.
-#    --max-pages stops the cycle early on purpose (exit 0, "cycle complete: NO"). Exit 7 is also accepted so a
-#    network hiccup mid-crawl does not stop the later offline steps. Progress is saved either way.
-Invoke-Step -Name "crawl results pages" -StepArgs @(
-    "crawl", "--db", $Db, "--url", $ResultsUrl, "--rps", "$Rps", "--max-pages", "$MaxPages", "--passes", "1"
-) -AllowedExit @(0, 7)
+# 1. The site is reachable, page 1 passes the schema canary, pagination depth and type coverage are reported.
+try {
+    Invoke-Step -Name "probe (deep)" -StepArgs (@("probe", "--deep") + $net)
+} catch {
+    Write-Host ""
+    Write-Host "Probe failed. Comparing transports."
+    & $Python aqarmap_scraper.py probe --diagnose
+    throw
+}
 
-# 3. Proves: every parsed column can be rebuilt from stored data with no network.
-Invoke-Step -Name "reparse offline" -StepArgs @("reparse", "--db", $Db)
+# 2. Rows land in the database. --max-pages stops early on purpose (exit 0, "cycle complete: NO").
+#    Exit 7 is accepted so a network hiccup does not block the offline steps. Progress is saved either way.
+Invoke-Step -Name "crawl results pages" -StepArgs (@("crawl", "--db", $Db, "--max-pages", "$MaxPages") + $net) -AllowedExit @(0, 7)
 
-# 4. Proves: detail pages enrich existing rows without creating duplicates.
-#    --url is passed so the script uses the same host as the crawl.
-Invoke-Step -Name "details (limited)" -StepArgs @(
-    "details", "--db", $Db, "--url", $ResultsUrl, "--limit", "$DetailLimit", "--rps", "$Rps"
-)
-
-# 5. Proves: the quality flags and coverage table run on the new data.
+# 3-6. Offline.
+Invoke-Step -Name "reparse" -StepArgs @("reparse", "--db", $Db)
+Invoke-Step -Name "status" -StepArgs @("status", "--db", $Db)
 Invoke-Step -Name "validate" -StepArgs @("validate", "--db", $Db, "--out", "data/flagged.csv")
-
-# 6. Proves: all export formats write, and the data dictionary lists the new columns.
 Invoke-Step -Name "export to data/" -StepArgs @("export", "--db", $Db, "--format", "all", "--out", "data/listings")
 
 Write-Host ""
